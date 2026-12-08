@@ -1,0 +1,11 @@
+post_install() {
+  cat <<'MSG'
+==> rsdraw needs a Wayland compositor with wlr-layer-shell support
+    (Hyprland, Sway, river, niri, KDE Plasma). It does not run on GNOME.
+==> Start it with `rsdraw`, then bind `rsdraw toggle` to a key, e.g. Hyprland:
+      bind = $mainMod, D, exec, rsdraw toggle
+==> A config is created on first run at ~/.config/rsdraw/config.toml.
+    Press F1 inside rsdraw for help.
+MSG
+}
+

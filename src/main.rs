@@ -8,7 +8,7 @@ mod model;
 mod screenshot;
 use rsdraw_core::{canvas, fonts};
 
-const VERSION: &str = "rsdraw 1.0.0";
+const VERSION: &str = concat!("rsdraw ", env!("CARGO_PKG_VERSION"));
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
