@@ -1,8 +1,33 @@
 //! Scene edits and history are independent of GTK event delivery.
+//!
+//! Elements are reference counted and copy-on-write: undo snapshots, the
+//! clipboard, drags and the renderer's cache share unchanged elements instead
+//! of deep-copying the whole scene for every edit.
 use crate::{canvas::*, config::Config, keys::Action};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 const HISTORY_LIMIT: usize = 100;
+/// Slider changes closer together than this form one undo step.
+const LIVE_EDIT_WINDOW: Duration = Duration::from_millis(700);
+/// Excalidraw's MIN_ZOOM, MAX_ZOOM and ZOOM_STEP.
+pub const MIN_ZOOM: f64 = 0.1;
+pub const MAX_ZOOM: f64 = 30.;
+pub const ZOOM_STEP: f64 = 0.1;
+pub type Elements = Vec<Rc<Element>>;
+
+/// Excalidraw's getNormalizedZoom: rounded to 6 decimals and clamped.
+pub fn normalized_zoom(zoom: f64) -> f64 {
+    ((zoom * 1e6).round() / 1e6).clamp(MIN_ZOOM, MAX_ZOOM)
+}
+/// Element-wise identity, falling back to value equality.
+pub fn same_elements(a: &[Rc<Element>], b: &[Rc<Element>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Rc::ptr_eq(x, y) || x == y)
+}
+
 #[derive(Clone)]
 pub enum Drag {
     Draw {
@@ -10,13 +35,13 @@ pub enum Drag {
     },
     Move {
         origin: Point,
-        before: Vec<Element>,
-        originals: Vec<Element>,
+        before: Elements,
+        originals: Elements,
     },
     Resize {
         bounds: Bounds,
-        before: Vec<Element>,
-        originals: Vec<Element>,
+        before: Elements,
+        originals: Elements,
     },
     Marquee {
         origin: Point,
@@ -24,7 +49,7 @@ pub enum Drag {
         previous: BTreeSet<usize>,
     },
     Erase {
-        before: Vec<Element>,
+        before: Elements,
         last: Point,
     },
     Pan {
@@ -34,7 +59,7 @@ pub enum Drag {
 }
 
 pub struct Scene {
-    pub elements: Vec<Element>,
+    pub elements: Elements,
     pub selected: BTreeSet<usize>,
     pub preview: Option<Element>,
     pub editing: Option<Element>,
@@ -43,12 +68,18 @@ pub struct Scene {
     pub tool: Tool,
     pub tool_lock: bool,
     pub style: Style,
+    /// Render-time color transform, as Excalidraw's appState.theme.
+    pub theme: Theme,
     pub pan: Point,
     pub zoom: f64,
     pub space_down: bool,
-    pub clipboard: Vec<Element>,
-    undo: Vec<Vec<Element>>,
-    redo: Vec<Vec<Element>>,
+    pub clipboard: Elements,
+    undo: Vec<Elements>,
+    redo: Vec<Elements>,
+    /// Counts history changes, so a live edit can tell nothing else happened.
+    history_generation: u64,
+    /// The last live (slider) edit: its control, time, and history generation.
+    live_edit: Option<(&'static str, Instant, u64)>,
 }
 impl Scene {
     pub fn new(config: &Config) -> Self {
@@ -71,16 +102,18 @@ impl Scene {
                 stroke_style: d.stroke_style,
                 font: d.font_family.clone(),
                 font_size: d.font_size,
-                theme: d.theme,
                 rounded: d.rounded,
                 stroke_variability: d.stroke_variability,
             },
+            theme: d.theme,
             pan: (0., 0.),
             zoom: 1.,
             space_down: false,
             clipboard: vec![],
             undo: vec![],
             redo: vec![],
+            history_generation: 0,
+            live_edit: None,
         }
     }
     pub fn world(&self, p: Point) -> Point {
@@ -92,8 +125,8 @@ impl Scene {
     pub fn screen(&self, p: Point) -> Point {
         (p.0 * self.zoom + self.pan.0, p.1 * self.zoom + self.pan.1)
     }
-    fn record(&mut self, before: Vec<Element>) {
-        if before == self.elements {
+    fn record(&mut self, before: Elements) {
+        if same_elements(&before, &self.elements) {
             return;
         }
         if self.undo.len() == HISTORY_LIMIT {
@@ -101,6 +134,7 @@ impl Scene {
         }
         self.undo.push(before);
         self.redo.clear();
+        self.history_generation += 1;
     }
     pub fn undo(&mut self) {
         self.cancel_drag();
@@ -108,6 +142,7 @@ impl Scene {
             self.redo
                 .push(std::mem::replace(&mut self.elements, before));
             self.selected.clear();
+            self.history_generation += 1;
         }
     }
     pub fn redo(&mut self) {
@@ -115,14 +150,27 @@ impl Scene {
         if let Some(after) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.elements, after));
             self.selected.clear();
+            self.history_generation += 1;
         }
     }
     pub fn selection_bounds(&self) -> Option<Bounds> {
         self.selected
             .iter()
             .filter_map(|&i| self.elements.get(i))
-            .map(Element::bounds)
+            .map(|e| e.bounds())
             .reduce(Bounds::union)
+    }
+    /// Excalidraw's bottom-right ("se") transform handle: 8 px square,
+    /// 2 px outside the selection border's corner.
+    pub fn resize_handle(&self) -> Option<Bounds> {
+        let b = self.selection_bounds()?;
+        let z = self.zoom;
+        Some(Bounds {
+            x: b.x + b.w + 2. / z,
+            y: b.y + b.h + 2. / z,
+            w: 8. / z,
+            h: 8. / z,
+        })
     }
     pub fn hit(&self, p: Point) -> Option<usize> {
         self.elements.iter().rposition(|e| e.hit(p, 6. / self.zoom))
@@ -139,7 +187,7 @@ impl Scene {
         self.editing = Some(
             index
                 .and_then(|i| self.elements.get(i))
-                .cloned()
+                .map(|e| e.as_ref().clone())
                 .unwrap_or_else(|| {
                     Element::new(
                         Geometry::Text {
@@ -155,17 +203,19 @@ impl Scene {
     pub fn commit_text(&mut self) {
         if let Some(e) = self.editing.take() {
             let before = self.elements.clone();
-            let nonempty = matches!(&e.geometry,Geometry::Text{text,..} if !text.trim().is_empty());
+            let nonempty = e.text().is_some_and(|text| !text.trim().is_empty());
             if let Some(i) = self.edit_index.take() {
                 if nonempty {
-                    self.elements[i] = e;
+                    if *self.elements[i] != e {
+                        self.elements[i] = Rc::new(e);
+                    }
                     self.selected = BTreeSet::from([i]);
                 } else {
                     self.elements.remove(i);
                     self.selected.clear();
                 }
             } else if nonempty {
-                self.elements.push(e);
+                self.elements.push(Rc::new(e));
                 self.selected = BTreeSet::from([self.elements.len() - 1]);
             }
             self.record(before);
@@ -194,14 +244,15 @@ impl Scene {
         self.selected.clear();
         self.record(before);
     }
+    /// Duplicates the selection with new seeds (Excalidraw's Ctrl+D).
     pub fn duplicate(&mut self, offset: Point) {
         let before = self.elements.clone();
         let mut new = BTreeSet::new();
         for i in self.selected.clone() {
-            let mut e = self.elements[i].clone();
+            let mut e = self.elements[i].duplicate();
             e.translate(offset.0, offset.1);
             new.insert(self.elements.len());
-            self.elements.push(e);
+            self.elements.push(Rc::new(e));
         }
         self.selected = new;
         self.record(before);
@@ -219,10 +270,11 @@ impl Scene {
         }
         let before = self.elements.clone();
         self.selected.clear();
-        for mut e in self.clipboard.clone() {
+        for e in &self.clipboard {
+            let mut e = e.duplicate();
             e.translate(20., 20.);
             self.selected.insert(self.elements.len());
-            self.elements.push(e);
+            self.elements.push(Rc::new(e));
         }
         self.record(before);
         self.tool = Tool::Selection;
@@ -230,54 +282,47 @@ impl Scene {
     pub fn nudge(&mut self, dx: f64, dy: f64) {
         let before = self.elements.clone();
         for &i in &self.selected {
-            self.elements[i].translate(dx, dy);
+            Rc::make_mut(&mut self.elements[i]).translate(dx, dy);
         }
         self.record(before);
     }
+    /// The theme is applied when painting, so history needs no rewriting.
     pub fn set_theme(&mut self, theme: Theme) {
-        self.style.theme = theme;
-        for element in self.elements.iter_mut().chain(self.clipboard.iter_mut()) {
-            element.style.theme = theme;
-        }
-        for element in self.preview.iter_mut().chain(self.editing.iter_mut()) {
-            element.style.theme = theme;
-        }
-        for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            for element in snapshot {
-                element.style.theme = theme;
-            }
-        }
-        if let Some(drag) = &mut self.drag {
-            match drag {
-                Drag::Move {
-                    before, originals, ..
-                }
-                | Drag::Resize {
-                    before, originals, ..
-                } => {
-                    for element in before.iter_mut().chain(originals.iter_mut()) {
-                        element.style.theme = theme;
-                    }
-                }
-                Drag::Erase { before, .. } => {
-                    for element in before {
-                        element.style.theme = theme;
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.theme = theme;
     }
     pub fn restyle(&mut self, change: impl Fn(&mut Style)) {
+        self.live_edit = None;
+        self.apply_style(&change, true);
+    }
+    /// A restyle from a continuously dragged control such as an F1 slider.
+    /// Successive changes from the same control become one undo step.
+    pub fn restyle_live(&mut self, control: &'static str, change: impl Fn(&mut Style)) {
+        let merge = self.live_edit.is_some_and(|(c, at, generation)| {
+            c == control && at.elapsed() < LIVE_EDIT_WINDOW && generation == self.history_generation
+        });
+        let recorded = self.apply_style(&change, !merge);
+        self.live_edit =
+            (merge || recorded).then(|| (control, Instant::now(), self.history_generation));
+    }
+    /// Returns whether an undo step was recorded.
+    fn apply_style(&mut self, change: &impl Fn(&mut Style), record: bool) -> bool {
         change(&mut self.style);
         if let Some(e) = &mut self.editing {
-            change(&mut e.style);
+            e.set_style(change);
         }
         let before = self.elements.clone();
         for &i in &self.selected {
-            change(&mut self.elements[i].style);
+            let mut style = self.elements[i].style().clone();
+            change(&mut style);
+            if style != *self.elements[i].style() {
+                Rc::make_mut(&mut self.elements[i]).set_style(change);
+            }
         }
-        self.record(before);
+        let generation = self.history_generation;
+        if record {
+            self.record(before);
+        }
+        self.history_generation != generation
     }
     pub fn reorder(&mut self, action: Action) {
         if self.selected.is_empty() {
@@ -317,27 +362,45 @@ impl Scene {
         self.elements = tagged.into_iter().map(|(_, e)| e).collect();
         self.record(before);
     }
-    pub fn zoom_at(&mut self, factor: f64, screen: Point) {
+    /// Zooms to `zoom` (normalized) keeping the scene point under `screen`.
+    pub fn zoom_to(&mut self, zoom: f64, screen: Point) {
         let world = self.world(screen);
-        self.zoom = (self.zoom * factor).clamp(0.1, 8.);
+        self.zoom = normalized_zoom(zoom);
         self.pan = (
             screen.0 - world.0 * self.zoom,
             screen.1 - world.1 * self.zoom,
         );
     }
+    /// Excalidraw's wheel zoom (App.wheel.ts zoomBy); `delta_y` is in CSS
+    /// pixels and positive zooms out.
+    pub fn zoom_by_wheel(&mut self, delta_y: f64, screen: Point) {
+        if delta_y == 0. {
+            return;
+        }
+        let sign = delta_y.signum();
+        let max_step = ZOOM_STEP * 100.;
+        let abs = delta_y.abs();
+        let delta = if abs > max_step {
+            max_step * sign
+        } else {
+            delta_y
+        };
+        let mut zoom = self.zoom - delta / 100.;
+        zoom += self.zoom.max(1.).log10() * -sign * (abs / 20.).min(1.);
+        self.zoom_to(zoom, screen);
+    }
+    /// Excalidraw's zoom to fit: centers all elements, never zooming past 100%.
     pub fn zoom_fit(&mut self, w: f64, h: f64) {
         if let Some(b) = self
             .elements
             .iter()
-            .map(Element::bounds)
+            .map(|e| e.bounds())
             .reduce(Bounds::union)
         {
-            self.zoom = ((w - 160.) / b.w.max(1.))
-                .min((h - 180.) / b.h.max(1.))
-                .clamp(0.1, 8.);
+            self.zoom = normalized_zoom((w / b.w.max(1.)).min(h / b.h.max(1.)).min(1.));
             self.pan = (
-                (w - b.w * self.zoom) / 2. - b.x * self.zoom,
-                (h - b.h * self.zoom) / 2. - b.y * self.zoom,
+                w / 2. - (b.x + b.w / 2.) * self.zoom,
+                h / 2. - (b.y + b.h / 2.) * self.zoom,
             );
         }
     }
@@ -354,8 +417,8 @@ impl Scene {
         match self.tool {
             Tool::Text => self.begin_text(p, None),
             Tool::Selection => {
-                if let Some(b) = self.selection_bounds() {
-                    if distance(p, (b.x + b.w, b.y + b.h)) <= 9. / self.zoom {
+                if let (Some(b), Some(handle)) = (self.selection_bounds(), self.resize_handle()) {
+                    if handle.contains(p, 2. / self.zoom) {
                         self.drag = Some(Drag::Resize {
                             bounds: b,
                             before: self.elements.clone(),
@@ -375,13 +438,15 @@ impl Scene {
                     }
                     let before = self.elements.clone();
                     if alt {
-                        let originals: Vec<_> = self
+                        // Alt+drag leaves copies behind and moves the originals'
+                        // duplicates, each with a new seed.
+                        let copies: Vec<_> = self
                             .selected
                             .iter()
-                            .map(|&i| self.elements[i].clone())
+                            .map(|&i| Rc::new(self.elements[i].duplicate()))
                             .collect();
                         self.selected.clear();
-                        for e in originals {
+                        for e in copies {
                             self.selected.insert(self.elements.len());
                             self.elements.push(e);
                         }
@@ -413,7 +478,7 @@ impl Scene {
             tool => {
                 self.selected.clear();
                 let geometry = if tool == Tool::Freehand {
-                    Geometry::Stroke(vec![p])
+                    Geometry::stroke(&[p])
                 } else {
                     Geometry::Shape {
                         tool,
@@ -438,27 +503,23 @@ impl Scene {
                     self.pan = (pan.0 + screen.0 - origin.0, pan.1 + screen.1 - origin.1)
                 }
                 Drag::Draw { origin } => {
+                    let zoom = self.zoom;
                     if let Some(e) = &mut self.preview {
-                        match &mut e.geometry {
-                            Geometry::Stroke(points) => {
-                                if points
-                                    .last()
-                                    .is_none_or(|&last| distance(last, p) >= 0.5 / self.zoom)
-                                {
-                                    points.push(p);
-                                }
+                        if let Some(last) = e.geometry().last_sample() {
+                            if distance(last, p) >= 0.5 / zoom {
+                                e.geometry_mut().push_sample(p);
                             }
-                            Geometry::Shape { tool, start, end } => {
-                                (*start, *end) = constrained_shape(*tool, *origin, p, shift, alt);
+                        } else if let Geometry::Shape { tool, .. } = *e.geometry() {
+                            let shape = constrained_shape(tool, *origin, p, shift, alt);
+                            if let Geometry::Shape { start, end, .. } = e.geometry_mut() {
+                                (*start, *end) = shape;
                             }
-                            _ => {}
                         }
                     }
                 }
                 Drag::Move {
                     origin, originals, ..
                 } => {
-                    self.elements.clone_from(originals);
                     let mut dx = p.0 - origin.0;
                     let mut dy = p.1 - origin.1;
                     if shift {
@@ -469,13 +530,14 @@ impl Scene {
                         }
                     }
                     for &i in &self.selected {
-                        self.elements[i].translate(dx, dy);
+                        let mut e = originals[i].as_ref().clone();
+                        e.translate(dx, dy);
+                        self.elements[i] = Rc::new(e);
                     }
                 }
                 Drag::Resize {
                     bounds, originals, ..
                 } => {
-                    self.elements.clone_from(originals);
                     let mut w = (p.0 - bounds.x).max(1.);
                     let mut h = (p.1 - bounds.y).max(1.);
                     if shift {
@@ -490,7 +552,9 @@ impl Scene {
                         h,
                     };
                     for &i in &self.selected {
-                        self.elements[i].resize(*bounds, to);
+                        let mut e = originals[i].as_ref().clone();
+                        e.resize(*bounds, to);
+                        self.elements[i] = Rc::new(e);
                     }
                 }
                 Drag::Marquee {
@@ -527,9 +591,9 @@ impl Scene {
             Some(Drag::Draw { .. }) => {
                 if let Some(e) = self.preview.take() {
                     let b = e.bounds();
-                    if matches!(e.geometry, Geometry::Stroke(_)) || b.w > 2. || b.h > 2. {
+                    if matches!(e.geometry(), Geometry::Stroke { .. }) || b.w > 2. || b.h > 2. {
                         let before = self.elements.clone();
-                        self.elements.push(e);
+                        self.elements.push(Rc::new(e));
                         self.record(before);
                         if !self.tool_lock && self.tool != Tool::Freehand {
                             self.tool = Tool::Selection;
@@ -620,12 +684,19 @@ mod tests {
         let mut s = scene();
         rect(&mut s);
         rect(&mut s);
+        let history = s.undo.clone();
         s.set_theme(Theme::Light);
-        assert!(s.elements.iter().all(|e| e.style.theme == Theme::Light));
+        assert_eq!(s.theme, Theme::Light);
         s.undo();
         s.redo();
-        assert!(s.elements.iter().all(|e| e.style.theme == Theme::Light));
-        assert_eq!(s.style.theme, Theme::Light);
+        assert_eq!(s.theme, Theme::Light);
+        assert!(
+            history
+                .iter()
+                .zip(&s.undo)
+                .all(|(a, b)| a.iter().zip(b).all(|(x, y)| Rc::ptr_eq(x, y))),
+            "a theme change must not copy history"
+        );
     }
     #[test]
     fn zoom_preserves_pointer_world_position() {
@@ -633,25 +704,95 @@ mod tests {
         s.pan = (30., 40.);
         let p = (200., 300.);
         let world = s.world(p);
-        s.zoom_at(2., p);
+        s.zoom_to(2., p);
         assert_eq!(s.world(p), world);
+        s.zoom_to(1000., p);
+        assert_eq!(s.zoom, MAX_ZOOM);
+        s.zoom = 1.;
+        s.zoom_by_wheel(100., p);
+        assert!(
+            (s.zoom - 0.9).abs() < 1e-9,
+            "one wheel notch is one ZOOM_STEP"
+        );
+    }
+    #[test]
+    fn history_shares_unchanged_elements() {
+        let mut s = scene();
+        for _ in 0..5 {
+            rect(&mut s);
+        }
+        s.tool = Tool::Freehand;
+        s.pointer_down((0., 0.), false, false, false);
+        for i in 0..200 {
+            s.pointer_move((i as f64, (i as f64 * 0.1).sin() * 20.), false, false);
+        }
+        s.pointer_up((200., 0.), false, false);
+        let stroke = s.elements.len() - 1;
+        let samples = |e: &Element| match e.geometry() {
+            Geometry::Stroke { points, .. } => points.clone(),
+            _ => unreachable!(),
+        };
+        let original = samples(&s.elements[stroke]);
+        s.selected = [stroke].into();
+        for _ in 0..10 {
+            s.nudge(1., 0.);
+        }
+        assert!(Rc::ptr_eq(&original, &samples(&s.elements[stroke])));
+        for snapshot in s.undo.iter().filter(|snapshot| snapshot.len() >= 5) {
+            assert!(
+                snapshot[..5]
+                    .iter()
+                    .zip(&s.elements[..5])
+                    .all(|(a, b)| Rc::ptr_eq(a, b)),
+                "unchanged elements are shared, not copied"
+            );
+        }
+        s.duplicate((10., 10.));
+        assert_ne!(s.elements[stroke].seed(), s.elements.last().unwrap().seed());
+    }
+    #[test]
+    fn slider_drag_is_one_undo_step() {
+        let mut s = scene();
+        rect(&mut s);
+        s.selected = [0].into();
+        let original = s.elements[0].style().width;
+        for w in [3., 4., 5., 6.5] {
+            s.restyle_live("width", |st| st.width = w);
+        }
+        assert_eq!(s.elements[0].style().width, 6.5);
+        s.restyle_live("roughness", |st| st.roughness = 2.);
+        s.undo();
+        assert_eq!(s.elements[0].style().roughness, 1.);
+        assert_eq!(s.elements[0].style().width, 6.5);
+        s.undo();
+        assert_eq!(s.elements[0].style().width, original);
+        // Anything else in between starts a new step.
+        s.redo();
+        s.selected = [0].into();
+        s.restyle_live("width", |st| st.width = 8.);
+        s.undo();
+        assert_eq!(s.elements[0].style().width, 6.5);
+    }
+    #[test]
+    fn zoom_to_fit_never_zooms_in_past_100_percent() {
+        let mut s = scene();
+        rect(&mut s);
+        s.zoom_fit(1000., 800.);
+        assert_eq!(s.zoom, 1.);
+        assert_eq!(s.screen((60., 50.)), (500., 400.));
     }
     #[test]
     fn multiline_text_and_empty_edit_history() {
         let mut s = scene();
         s.begin_text((10., 10.), None);
-        if let Geometry::Text { text, .. } = &mut s.editing.as_mut().unwrap().geometry {
-            *text = "hello\nworld".into();
-        }
+        *s.editing.as_mut().unwrap().text_mut().unwrap() = "hello\nworld".into();
         s.commit_text();
         assert_eq!(s.elements.len(), 1);
         s.undo();
         assert!(s.elements.is_empty());
         s.redo();
         s.begin_text((0., 0.), Some(0));
-        if let Geometry::Text { text, .. } = &mut s.editing.as_mut().unwrap().geometry {
-            text.clear();
-        }
+        s.editing.as_mut().unwrap().text_mut().unwrap().clear();
         s.commit_text();
         assert!(s.elements.is_empty());
         s.undo();

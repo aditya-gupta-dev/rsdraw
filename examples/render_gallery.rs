@@ -16,6 +16,7 @@ fn main() {
         if dark { 0.08 } else { 1. },
     );
     cr.paint().unwrap();
+    let theme = if dark { Theme::Dark } else { Theme::Light };
     let mut style = Style {
         color: parse_color("black").unwrap(),
         width: 2.,
@@ -25,7 +26,6 @@ fn main() {
         stroke_style: StrokeStyle::Solid,
         font: "Excalifont".into(),
         font_size: 36.,
-        theme: if dark { Theme::Dark } else { Theme::Light },
         rounded: true,
         stroke_variability: StrokeVariability::Constant,
     };
@@ -36,7 +36,7 @@ fn main() {
         },
         style.clone(),
     )
-    .draw(&cr);
+    .draw(&cr, theme);
     style.font_size = 20.;
     for (i, (tool, label)) in [
         (Tool::Rectangle, "Rectangle"),
@@ -56,7 +56,7 @@ fn main() {
             },
             style.clone(),
         )
-        .draw(&cr);
+        .draw(&cr, theme);
         Element::new(
             Geometry::Text {
                 pos: (x + 30., 290.),
@@ -64,7 +64,7 @@ fn main() {
             },
             style.clone(),
         )
-        .draw(&cr);
+        .draw(&cr, theme);
     }
     for (i, fill) in [FillStyle::Hachure, FillStyle::CrossHatch, FillStyle::Solid]
         .into_iter()
@@ -82,7 +82,7 @@ fn main() {
             },
             s,
         )
-        .draw(&cr);
+        .draw(&cr, theme);
     }
     Element::new(
         Geometry::Shape {
@@ -92,8 +92,8 @@ fn main() {
         },
         style.clone(),
     )
-    .draw(&cr);
-    let points = (0..70)
+    .draw(&cr, theme);
+    let points: Vec<_> = (0..70)
         .map(|i| {
             let t = i as f64 / 69.;
             (
@@ -105,7 +105,7 @@ fn main() {
     let mut pen = style.clone();
     pen.width = 3.;
     pen.color = parse_color("blue").unwrap();
-    Element::new(Geometry::Stroke(points), pen).draw(&cr);
+    Element::new(Geometry::stroke(&points), pen).draw(&cr, theme);
     Element::new(
         Geometry::Text {
             pos: (650., 570.),
@@ -113,7 +113,7 @@ fn main() {
         },
         style,
     )
-    .draw(&cr);
+    .draw(&cr, theme);
     surface
         .write_to_png(&mut std::fs::File::create(&output).unwrap())
         .unwrap();

@@ -15,7 +15,6 @@ fn main() {
         stroke_style: StrokeStyle::Solid,
         font: "Excalifont".into(),
         font_size: 20.,
-        theme: Theme::Dark,
         rounded: true,
         stroke_variability: StrokeVariability::Constant,
     };
@@ -34,14 +33,14 @@ fn main() {
             let samples = 5;
             let mut last = None;
             for _ in 0..samples {
-                let e = Element::new(Geometry::Stroke(points.clone()), style.clone());
-                e.draw(&cr);
+                let e = Element::new(Geometry::stroke(&points), style.clone());
+                e.draw(&cr, Theme::Dark);
                 last = Some(e);
             }
             let uncached = begin.elapsed().as_secs_f64() * 1000. / samples as f64;
             let begin = Instant::now();
             for _ in 0..samples {
-                last.as_ref().unwrap().draw(&cr);
+                last.as_ref().unwrap().draw(&cr, Theme::Dark);
             }
             let cached = begin.elapsed().as_secs_f64() * 1000. / samples as f64;
             println!("{variability:?},{count},{uncached:.3},{cached:.3}");
@@ -57,7 +56,7 @@ fn main() {
             },
             style.clone(),
         )
-        .draw(&cr);
+        .draw(&cr, Theme::Dark);
     }
     println!("line,2,{:.3},-", begin.elapsed().as_secs_f64() * 10.);
 }

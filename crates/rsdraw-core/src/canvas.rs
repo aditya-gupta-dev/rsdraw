@@ -1,4 +1,4 @@
-use crate::rendering::{self, RenderData};
+use crate::rendering::{self, Op, RenderData, SetKind, Shape, Stroke};
 use cairo::Context;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,7 +76,6 @@ pub struct Style {
     pub stroke_style: StrokeStyle,
     pub font: String,
     pub font_size: f64,
-    pub theme: Theme,
     pub rounded: bool,
     pub stroke_variability: StrokeVariability,
 }
@@ -124,78 +123,232 @@ pub enum Geometry {
         start: Point,
         end: Point,
     },
-    Stroke(Vec<Point>),
+    /// Freehand samples relative to `origin` (the first sample is `(0, 0)`),
+    /// as Excalidraw stores freedraw points relative to the element position.
+    /// Moving a stroke changes only its origin; copies share the samples.
+    Stroke {
+        origin: Point,
+        points: Rc<Vec<Point>>,
+    },
     Text {
         pos: Point,
         text: String,
     },
 }
+impl Geometry {
+    /// A freehand stroke from absolute scene samples.
+    pub fn stroke(samples: &[Point]) -> Self {
+        let origin = samples.first().copied().unwrap_or((0., 0.));
+        Self::Stroke {
+            origin,
+            points: Rc::new(
+                samples
+                    .iter()
+                    .map(|p| (p.0 - origin.0, p.1 - origin.1))
+                    .collect(),
+            ),
+        }
+    }
+    /// Appends an absolute sample to a stroke.
+    pub fn push_sample(&mut self, p: Point) {
+        if let Self::Stroke { origin, points } = self {
+            Rc::make_mut(points).push((p.0 - origin.0, p.1 - origin.1));
+        }
+    }
+    /// The last sample of a stroke in scene coordinates.
+    pub fn last_sample(&self) -> Option<Point> {
+        match self {
+            Self::Stroke { origin, points } => {
+                points.last().map(|p| (p.0 + origin.0, p.1 + origin.1))
+            }
+            _ => None,
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Element {
-    pub geometry: Geometry,
-    pub style: Style,
-    pub seed: u64,
-    cache: RefCell<Option<Rc<CachedPaths>>>,
-}
-#[derive(Debug)]
-struct CachedPaths {
     geometry: Geometry,
     style: Style,
     seed: u64,
-    paths: Rc<RenderData>,
+    cache: RefCell<Cache>,
 }
-impl CachedPaths {
-    fn matches(&self, element: &Element) -> bool {
-        let a = &self.style;
-        let b = &element.style;
-        self.seed == element.seed
-            && self.geometry == element.geometry
-            && a.width == b.width
-            && a.roughness == b.roughness
-            && (a.fill.3 > 0.) == (b.fill.3 > 0.)
-            && a.fill_style == b.fill_style
-            && a.stroke_style == b.stroke_style
-            && a.rounded == b.rounded
-            && a.stroke_variability == b.stroke_variability
-    }
+/// Derived data, all relative to `render_origin` so that moving an element
+/// keeps it valid. Clones share generated paths.
+#[derive(Debug, Clone, Default)]
+struct Cache {
+    paths: Option<Rc<RenderData>>,
+    /// Stroke sample bounds or text line-box size.
+    extent: Option<Bounds>,
+    /// Painted extents, including stroke width, roughness and glyph overhang.
+    ink: Option<Bounds>,
+}
+/// Style properties that change generated geometry (not ink color).
+fn path_key(
+    s: &Style,
+) -> (
+    u64,
+    u64,
+    bool,
+    FillStyle,
+    StrokeStyle,
+    bool,
+    StrokeVariability,
+) {
+    (
+        s.width.to_bits(),
+        s.roughness.to_bits(),
+        s.fill.3 > 0.,
+        s.fill_style,
+        s.stroke_style,
+        s.rounded,
+        s.stroke_variability,
+    )
 }
 impl PartialEq for Element {
     fn eq(&self, other: &Self) -> bool {
-        self.geometry == other.geometry && self.style == other.style && self.seed == other.seed
+        self.seed == other.seed && self.geometry == other.geometry && self.style == other.style
     }
 }
 static SEED: AtomicU64 = AtomicU64::new(1234567);
+fn next_seed() -> u64 {
+    SEED.fetch_add(7919, Ordering::Relaxed)
+}
+thread_local! {
+    static MEASURE: Context = Context::new(
+        cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).expect("measure surface"),
+    )
+    .expect("measure context");
+}
 impl Element {
     pub fn new(geometry: Geometry, style: Style) -> Self {
         Self {
             geometry,
             style,
-            seed: SEED.fetch_add(7919, Ordering::Relaxed),
-            cache: RefCell::new(None),
+            seed: next_seed(),
+            cache: RefCell::default(),
         }
+    }
+    pub fn geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+    /// Mutable geometry; derived paths and bounds are regenerated afterwards.
+    pub fn geometry_mut(&mut self) -> &mut Geometry {
+        *self.cache.get_mut() = Cache::default();
+        &mut self.geometry
+    }
+    pub fn text(&self) -> Option<&str> {
+        match &self.geometry {
+            Geometry::Text { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+    pub fn text_mut(&mut self) -> Option<&mut String> {
+        match self.geometry_mut() {
+            Geometry::Text { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+    pub fn style(&self) -> &Style {
+        &self.style
+    }
+    /// Applies a style change, keeping cached geometry when only ink changes.
+    pub fn set_style(&mut self, change: impl FnOnce(&mut Style)) {
+        let before = (path_key(&self.style), self.style.font_size.to_bits());
+        let font = self.style.font.clone();
+        change(&mut self.style);
+        let cache = self.cache.get_mut();
+        if path_key(&self.style) != before.0 {
+            cache.paths = None;
+            cache.ink = None;
+        }
+        if self.style.font_size.to_bits() != before.1 || self.style.font != font {
+            cache.extent = None;
+            cache.ink = None;
+        }
+    }
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+    /// A copy with a new seed, as Excalidraw does for duplicates.
+    pub fn duplicate(&self) -> Self {
+        Self {
+            seed: next_seed(),
+            cache: RefCell::default(),
+            ..self.clone()
+        }
+    }
+    fn extent(&self, compute: impl FnOnce() -> Bounds) -> Bounds {
+        if let Some(b) = self.cache.borrow().extent {
+            return b;
+        }
+        let b = compute();
+        self.cache.borrow_mut().extent = Some(b);
+        b
     }
     pub fn bounds(&self) -> Bounds {
         match &self.geometry {
             Geometry::Shape { start, end, .. } => Bounds::between(*start, *end),
-            Geometry::Stroke(p) => p
-                .iter()
-                .fold(None, |b: Option<Bounds>, &p| {
-                    Some(b.map_or(Bounds::between(p, p), |b| b.union(Bounds::between(p, p))))
-                })
-                .unwrap_or(Bounds::between((0., 0.), (0., 0.))),
+            Geometry::Stroke { origin, points } => {
+                let b = self.extent(|| {
+                    points
+                        .iter()
+                        .map(|&p| Bounds::between(p, p))
+                        .reduce(Bounds::union)
+                        .unwrap_or(Bounds::between((0., 0.), (0., 0.)))
+                });
+                Bounds {
+                    x: b.x + origin.0,
+                    y: b.y + origin.1,
+                    ..b
+                }
+            }
             Geometry::Text { pos, text } => {
-                let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).unwrap();
-                let cr = Context::new(&surface).unwrap();
-                let (w, h) = crate::text::measure(&cr, text, &self.style);
+                let b = self.extent(|| {
+                    let (w, h) = MEASURE.with(|cr| crate::text::measure(cr, text, &self.style));
+                    Bounds { x: 0., y: 0., w, h }
+                });
                 Bounds {
                     x: pos.0,
                     y: pos.1,
-                    w,
-                    h,
+                    ..b
                 }
             }
         }
     }
+    /// Scene-space extents of everything `draw` paints (conservative).
+    pub fn ink_bounds(&self) -> Bounds {
+        let origin = self.render_origin();
+        let cached = self.cache.borrow().ink;
+        let b = cached.unwrap_or_else(|| {
+            let b = (|| {
+                let recording =
+                    cairo::RecordingSurface::create(cairo::Content::ColorAlpha, None).ok()?;
+                {
+                    let cr = Context::new(&recording).ok()?;
+                    cr.translate(-origin.0, -origin.1);
+                    self.draw(&cr, Theme::Light);
+                }
+                let (x, y, w, h) = recording.ink_extents();
+                Some(Bounds { x, y, w, h })
+            })()
+            .unwrap_or_else(|| {
+                let b = self.bounds();
+                Bounds {
+                    x: b.x - origin.0,
+                    y: b.y - origin.1,
+                    ..b
+                }
+            });
+            self.cache.borrow_mut().ink = Some(b);
+            b
+        });
+        Bounds {
+            x: b.x + origin.0,
+            y: b.y + origin.1,
+            ..b
+        }
+    }
+    /// Moves the element. Generated paths are origin-relative and stay valid.
     pub fn translate(&mut self, dx: f64, dy: f64) {
         let mv = |p: &mut Point| {
             p.0 += dx;
@@ -206,28 +359,41 @@ impl Element {
                 mv(start);
                 mv(end);
             }
-            Geometry::Stroke(p) => p.iter_mut().for_each(mv),
+            Geometry::Stroke { origin, .. } => mv(origin),
             Geometry::Text { pos, .. } => mv(pos),
         }
     }
     pub fn resize(&mut self, from: Bounds, to: Bounds) {
         let sx = to.w / from.w.max(1.);
         let sy = to.h / from.h.max(1.);
-        let map = |p: &mut Point| {
-            p.0 = to.x + (p.0 - from.x) * sx;
-            p.1 = to.y + (p.1 - from.y) * sy;
+        let map = |p: Point| (to.x + (p.0 - from.x) * sx, to.y + (p.1 - from.y) * sy);
+        *self.cache.get_mut() = Cache::default();
+        let placeholder = Geometry::Shape {
+            tool: Tool::Line,
+            start: (0., 0.),
+            end: (0., 0.),
         };
-        match &mut self.geometry {
-            Geometry::Shape { start, end, .. } => {
-                map(start);
-                map(end);
+        self.geometry = match std::mem::replace(&mut self.geometry, placeholder) {
+            Geometry::Shape { tool, start, end } => Geometry::Shape {
+                tool,
+                start: map(start),
+                end: map(end),
+            },
+            Geometry::Stroke { origin, points } => {
+                let samples: Vec<Point> = points
+                    .iter()
+                    .map(|p| map((p.0 + origin.0, p.1 + origin.1)))
+                    .collect();
+                Geometry::stroke(&samples)
             }
-            Geometry::Stroke(p) => p.iter_mut().for_each(map),
-            Geometry::Text { pos, .. } => {
-                map(pos);
+            Geometry::Text { pos, text } => {
                 self.style.font_size = (self.style.font_size * sx.min(sy)).clamp(6., 256.);
+                Geometry::Text {
+                    pos: map(pos),
+                    text,
+                }
             }
-        }
+        };
     }
     pub fn hit(&self, p: Point, tolerance: f64) -> bool {
         let b = self.bounds();
@@ -237,23 +403,29 @@ impl Element {
         }
         match &self.geometry {
             Geometry::Text { .. } => true,
-            Geometry::Stroke(_) => {
-                let origin = self.render_origin();
-                if let Ok(paths) = self.paths() {
-                    let outline: Vec<Point> = paths
-                        .outline
-                        .iter()
-                        .map(|p| (p[0] + origin.0, p[1] + origin.1))
-                        .collect();
-                    if inside_polygon(p, &outline) {
-                        return true;
-                    }
-                    return (0..outline.len()).any(|i| {
+            Geometry::Stroke { origin, .. } => {
+                let Ok(paths) = self.paths() else {
+                    return false;
+                };
+                // The filled outline already includes the stroke width.
+                let outline: Vec<Point> = paths
+                    .drawables
+                    .iter()
+                    .flat_map(|d| &d.sets)
+                    .flat_map(|s| &s.ops)
+                    .map(|op| {
+                        let [x, y] = op.end();
+                        (x + origin.0, y + origin.1)
+                    })
+                    .collect();
+                if outline.is_empty() {
+                    return false;
+                }
+                inside_polygon(p, &outline)
+                    || (0..outline.len()).any(|i| {
                         distance_to_segment(p, outline[i], outline[(i + 1) % outline.len()])
                             <= tolerance
-                    });
-                }
-                false
+                    })
             }
             Geometry::Shape { tool, start, end } => {
                 if matches!(tool, Tool::Arrow | Tool::Line) {
@@ -261,7 +433,7 @@ impl Element {
                         return true;
                     }
                     return *tool == Tool::Arrow
-                        && arrow_wings(*start, *end, self.style.width)
+                        && arrow_wings(*start, *end)
                             .iter()
                             .any(|&a| distance_to_segment(p, *end, a) <= tol);
                 }
@@ -290,11 +462,10 @@ impl Element {
     }
     pub fn render_request(&self) -> (Point, rendering::Request) {
         let s = &self.style;
-        let (origin, tool, width, height, end, points) = match &self.geometry {
+        let origin = self.render_origin();
+        let (tool, width, height, end, points) = match &self.geometry {
             Geometry::Shape { tool, start, end } => {
                 let b = Bounds::between(*start, *end);
-                let linear = matches!(tool, Tool::Line | Tool::Arrow);
-                let origin = if linear { *start } else { (b.x, b.y) };
                 let name = match tool {
                     Tool::Rectangle => "rectangle",
                     Tool::Diamond => "diamond",
@@ -305,7 +476,6 @@ impl Element {
                     _ => unreachable!(),
                 };
                 (
-                    origin,
                     name,
                     b.w,
                     b.h,
@@ -313,19 +483,8 @@ impl Element {
                     Vec::<Point>::new(),
                 )
             }
-            Geometry::Stroke(points) => {
-                let origin = points.first().copied().unwrap_or((0., 0.));
-                (
-                    origin,
-                    "freehand",
-                    0.,
-                    0.,
-                    (0., 0.),
-                    points
-                        .iter()
-                        .map(|p| (p.0 - origin.0, p.1 - origin.1))
-                        .collect(),
-                )
+            Geometry::Stroke { points, .. } => {
+                ("freehand", 0., 0., (0., 0.), points.as_ref().clone())
             }
             Geometry::Text { .. } => unreachable!("text is rendered with Pango"),
         };
@@ -365,7 +524,7 @@ impl Element {
     }
     fn render_origin(&self) -> Point {
         match &self.geometry {
-            Geometry::Stroke(points) => points.first().copied().unwrap_or((0., 0.)),
+            Geometry::Stroke { origin, .. } => *origin,
             Geometry::Shape { tool, start, end } => {
                 if matches!(tool, Tool::Arrow | Tool::Line) {
                     *start
@@ -377,12 +536,10 @@ impl Element {
         }
     }
     fn paths(&self) -> Result<Rc<RenderData>, String> {
-        if let Some(cache) = &*self.cache.borrow() {
-            if cache.matches(self) {
-                return Ok(cache.paths.clone());
-            }
+        if let Some(paths) = &self.cache.borrow().paths {
+            return Ok(paths.clone());
         }
-        let data = if let Geometry::Stroke(points) = &self.geometry {
+        let data = if let Geometry::Stroke { points, .. } = &self.geometry {
             rendering::freehand(
                 points,
                 self.style.width,
@@ -393,21 +550,17 @@ impl Element {
             rendering::generate_request(&self.render_request().1)?
         };
         let paths = Rc::new(data);
-        *self.cache.borrow_mut() = Some(Rc::new(CachedPaths {
-            geometry: self.geometry.clone(),
-            style: self.style.clone(),
-            seed: self.seed,
-            paths: paths.clone(),
-        }));
+        self.cache.borrow_mut().paths = Some(paths.clone());
         Ok(paths)
     }
-    pub fn draw(&self, cr: &Context) {
+    /// Paints the element; `theme` applies Excalidraw's dark-mode color filter.
+    pub fn draw(&self, cr: &Context, theme: Theme) {
         let _ = cr.save();
         let s = &self.style;
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_join(cairo::LineJoin::Round);
         if let Geometry::Text { pos, text } = &self.geometry {
-            source(cr, display_color(s.color, s.theme));
+            source(cr, display_color(s.color, theme));
             crate::text::draw(cr, *pos, text, s);
         } else {
             let origin = self.render_origin();
@@ -418,52 +571,48 @@ impl Element {
                         for set in &drawable.sets {
                             cr.new_path();
                             for operation in &set.ops {
-                                let d = &operation.data;
-                                match operation.op.as_str() {
-                                    "move" => cr.move_to(d[0], d[1]),
-                                    "lineTo" => cr.line_to(d[0], d[1]),
-                                    "bcurveTo" => cr.curve_to(d[0], d[1], d[2], d[3], d[4], d[5]),
-                                    _ => unreachable!("unsupported upstream path operation"),
+                                match *operation {
+                                    Op::Move(d) => cr.move_to(d[0], d[1]),
+                                    Op::Line(d) => cr.line_to(d[0], d[1]),
+                                    Op::Curve(d) => cr.curve_to(d[0], d[1], d[2], d[3], d[4], d[5]),
                                 }
                             }
                             cr.set_dash(&[], 0.);
-                            if set.r#type == "fillPath" {
-                                source(
-                                    cr,
-                                    display_color(
-                                        if matches!(self.geometry, Geometry::Stroke(_)) {
-                                            s.color
-                                        } else {
-                                            s.fill
-                                        },
-                                        s.theme,
-                                    ),
-                                );
-                                cr.set_fill_rule(
-                                    if matches!(
-                                        drawable.shape.as_str(),
-                                        "curve" | "polygon" | "path"
-                                    ) {
-                                        cairo::FillRule::EvenOdd
+                            match set.r#type {
+                                SetKind::FillPath => {
+                                    let fill = if matches!(self.geometry, Geometry::Stroke { .. }) {
+                                        s.color
                                     } else {
-                                        cairo::FillRule::Winding
-                                    },
-                                );
-                                let _ = cr.fill();
-                            } else {
-                                if set.r#type == "fillSketch" {
-                                    source(cr, display_color(s.fill, s.theme));
+                                        s.fill
+                                    };
+                                    source(cr, display_color(fill, theme));
+                                    cr.set_fill_rule(
+                                        if matches!(
+                                            drawable.shape,
+                                            Shape::Curve | Shape::Polygon | Shape::Path
+                                        ) {
+                                            cairo::FillRule::EvenOdd
+                                        } else {
+                                            cairo::FillRule::Winding
+                                        },
+                                    );
+                                    let _ = cr.fill();
+                                }
+                                SetKind::FillSketch => {
+                                    source(cr, display_color(s.fill, theme));
                                     cr.set_line_width(drawable.options.fill_weight);
-                                } else {
-                                    if drawable.options.stroke == "none" {
+                                    let _ = cr.stroke();
+                                }
+                                SetKind::Path => {
+                                    if drawable.options.stroke == Stroke::None {
                                         cr.new_path();
                                         continue;
                                     }
-                                    source(cr, display_color(s.color, s.theme));
+                                    source(cr, display_color(s.color, theme));
                                     cr.set_line_width(drawable.options.stroke_width);
                                     cr.set_dash(&drawable.options.stroke_line_dash, 0.);
+                                    let _ = cr.stroke();
                                 }
-                                let _ = cr.stroke();
                             }
                         }
                     }
@@ -525,10 +674,9 @@ fn inside_polygon(p: Point, pts: &[Point]) -> bool {
     }
     inside
 }
-fn arrow_wings(a: Point, b: Point, width: f64) -> [Point; 2] {
+fn arrow_wings(a: Point, b: Point) -> [Point; 2] {
     let len = distance(a, b);
     let head = 25_f64.min(len * 0.5);
-    let _ = width;
     let angle = (b.1 - a.1).atan2(b.0 - a.0);
     let spread = 20. * std::f64::consts::PI / 180.;
     [
@@ -664,7 +812,6 @@ pub(crate) mod tests {
             stroke_style: StrokeStyle::Solid,
             font: "sans-serif".into(),
             font_size: 20.,
-            theme: Theme::Light,
             rounded: true,
             stroke_variability: StrokeVariability::Constant,
         }
@@ -703,7 +850,6 @@ pub(crate) mod tests {
             ] {
                 let mut style = style();
                 style.color = parse_color(name).unwrap();
-                style.theme = theme;
                 let e = Element::new(
                     Geometry::Shape {
                         tool: Tool::Rectangle,
@@ -716,7 +862,7 @@ pub(crate) mod tests {
                     cairo::ImageSurface::create(cairo::Format::ARgb32, 160, 140).unwrap();
                 {
                     let cr = Context::new(&surface).unwrap();
-                    e.draw(&cr);
+                    e.draw(&cr, theme);
                 }
                 let expected = display_color(style.color, theme);
                 let data = surface.data().unwrap();
@@ -754,7 +900,7 @@ pub(crate) mod tests {
         );
         assert!(e.hit((10., 50.), 4.));
         assert!(!e.hit((60., 60.), 4.));
-        e.style.fill = parse_color("red").unwrap();
+        e.set_style(|s| s.fill = parse_color("red").unwrap());
         assert!(e.hit((60., 60.), 4.));
     }
     #[test]
@@ -766,23 +912,117 @@ pub(crate) mod tests {
     #[test]
     fn cached_geometry_is_shared_and_ink_changes_do_not_regenerate_it() {
         let mut element = Element::new(
-            Geometry::Stroke(vec![(0., 0.), (20., 20.), (30., 10.)]),
+            Geometry::stroke(&[(0., 0.), (20., 20.), (30., 10.)]),
             style(),
         );
         let first = element.paths().unwrap();
         let copy = element.clone();
         assert!(Rc::ptr_eq(&first, &copy.paths().unwrap()));
-        element.style.color = parse_color("blue").unwrap();
-        element.style.theme = Theme::Dark;
+        element.set_style(|s| s.color = parse_color("blue").unwrap());
         assert!(Rc::ptr_eq(&first, &element.paths().unwrap()));
-        if let Geometry::Stroke(points) = &mut element.geometry {
-            points.push((50., 20.));
-        }
+        element.translate(15., -4.);
+        assert!(
+            Rc::ptr_eq(&first, &element.paths().unwrap()),
+            "moving keeps origin-relative paths"
+        );
+        element.geometry_mut().push_sample((50., 20.));
         assert!(!Rc::ptr_eq(&first, &element.paths().unwrap()));
         assert!(
             Rc::ptr_eq(&first, &copy.paths().unwrap()),
             "editing a clone cannot invalidate the original"
         );
+        element.set_style(|s| s.width = 5.);
+        let wide = element.paths().unwrap();
+        element.set_style(|s| s.width = 5.);
+        assert!(Rc::ptr_eq(&wide, &element.paths().unwrap()));
+    }
+    #[test]
+    fn translated_stroke_shares_samples_and_renders_identically() {
+        let samples: Vec<Point> = (0..50)
+            .map(|i| (10. + i as f64 * 3., 40. + (i as f64 * 0.3).sin() * 20.))
+            .collect();
+        let a = Element::new(Geometry::stroke(&samples), style());
+        let mut b = a.clone();
+        b.translate(0., 0.);
+        b.translate(7., 3.);
+        let (Geometry::Stroke { points: pa, .. }, Geometry::Stroke { points: pb, .. }) =
+            (a.geometry(), b.geometry())
+        else {
+            unreachable!()
+        };
+        assert!(Rc::ptr_eq(pa, pb));
+        let moved: Vec<Point> = samples.iter().map(|p| (p.0 + 7., p.1 + 3.)).collect();
+        let fresh = Element::new(Geometry::stroke(&moved), style());
+        let render = |e: &Element| {
+            let mut s = cairo::ImageSurface::create(cairo::Format::ARgb32, 220, 120).unwrap();
+            {
+                let cr = Context::new(&s).unwrap();
+                e.draw(&cr, Theme::Light);
+            }
+            let data = s.data().unwrap().to_vec();
+            data
+        };
+        assert_eq!(render(&b), render(&fresh));
+        assert!(b.hit((moved[25].0, moved[25].1), 2.));
+    }
+    #[test]
+    fn ink_bounds_contain_every_painted_pixel() {
+        crate::fonts::register().unwrap();
+        let mut rough = style();
+        rough.roughness = 3.;
+        rough.width = 4.;
+        rough.fill = parse_color("red").unwrap();
+        rough.fill_style = FillStyle::CrossHatch;
+        let mut text = style();
+        text.font = "Excalifont".into();
+        text.font_size = 36.;
+        let shape = |tool| Geometry::Shape {
+            tool,
+            start: (60., 50.),
+            end: (180., 130.),
+        };
+        let samples: Vec<Point> = (0..80)
+            .map(|i| (40. + i as f64 * 2., 90. + (i as f64 * 0.2).sin() * 40.))
+            .collect();
+        let elements = [
+            Element::new(shape(Tool::Rectangle), rough.clone()),
+            Element::new(shape(Tool::Circle), rough.clone()),
+            Element::new(shape(Tool::Diamond), rough.clone()),
+            Element::new(shape(Tool::Arrow), rough.clone()),
+            Element::new(shape(Tool::Line), rough.clone()),
+            Element::new(Geometry::stroke(&samples), rough.clone()),
+            Element::new(
+                Geometry::Text {
+                    pos: (50., 60.),
+                    text: "Jumpy fog\nqgy".into(),
+                },
+                text,
+            ),
+        ];
+        for e in elements {
+            let ink = e.ink_bounds();
+            let mut s = cairo::ImageSurface::create(cairo::Format::ARgb32, 260, 220).unwrap();
+            {
+                let cr = Context::new(&s).unwrap();
+                e.draw(&cr, Theme::Light);
+            }
+            let stride = s.stride() as usize;
+            let data = s.data().unwrap();
+            let mut painted = 0;
+            for y in 0..220 {
+                for x in 0..260 {
+                    if data[y * stride + x * 4..][..4].iter().any(|&v| v != 0) {
+                        painted += 1;
+                        assert!(
+                            ink.contains((x as f64 + 0.5, y as f64 + 0.5), 1.),
+                            "{:?}: pixel {x},{y} outside {ink:?}",
+                            e.geometry()
+                        );
+                    }
+                }
+            }
+            assert!(painted > 0);
+        }
     }
     #[test]
     fn render_is_deterministic_and_not_empty() {
@@ -798,7 +1038,7 @@ pub(crate) mod tests {
             let mut s = cairo::ImageSurface::create(cairo::Format::ARgb32, 130, 130).unwrap();
             {
                 let cr = Context::new(&s).unwrap();
-                e.draw(&cr);
+                e.draw(&cr, Theme::Light);
             }
             let data = s.data().unwrap().to_vec();
             data

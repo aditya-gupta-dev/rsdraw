@@ -47,7 +47,7 @@ These open temporary test windows. They cover editing, hidden controls, palettes
 
 `excalidraw/` is a read-only, ignored reference checkout. Do not modify, stage, or commit it. The oracle records its exact commit. The supported rectangle, diamond, ellipse, two-point line/arrow, constant/variable freehand, and text tools follow its rendering algorithms. Triangle is an rsdraw extension. Other Excalidraw features (bound labels, elbow arrows, images, frames, scene-file interoperability) are not implemented.
 
-The core preserves seeded operation order, including random numbers consumed by zero-amplitude offsets. Do not introduce fresh random numbers on redraw. Paths are shared across history clones and cached by geometry/seed/style. Color changes reuse cached paths. Freehand fills go directly to Cairo as closed quadratic paths converted to cubics, preserving the reference's SVG coordinate truncation.
+The core preserves seeded operation order, including random numbers consumed by zero-amplitude offsets. Do not introduce fresh random numbers on redraw. Paths are cached per element relative to its origin, shared across history snapshots, and invalidated explicitly: `Element::geometry_mut`, `resize`, and path-affecting `set_style` changes clear them, while `translate` and color changes keep them. Mutate elements only through these methods. Freehand fills go directly to Cairo as closed quadratic paths converted to cubics, preserving the reference's SVG coordinate truncation.
 
 The 314 geometry fixtures compare every operation and rendered option within 1e-9. Freehand tests compare outline points and Cairo pixels against independently generated reference paths, including duplicate samples, sharp corners, reversals, empty inputs, long traces, and multiple widths. These pixel checks compare paths through the same Cairo backend; they do not claim browser rasterization is identical. Invalid non-finite outlines are rejected before reaching Cairo.
 
@@ -77,4 +77,4 @@ Measure fresh and cached native drawing on the same machine:
 taskset -c 0-4 cargo run --release -j 5 --example benchmark_drawing
 ```
 
-This is a headless Cairo benchmark, not a full compositor frame-rate measurement. Both constant and variable freehand now run in Rust. Input samples are preserved; there is no JS conversion or SVG parsing per pointer frame.
+This is a headless Cairo benchmark, not a full compositor frame-rate measurement. `model::tests::history_shares_unchanged_elements` guards the memory model: undo snapshots must share unchanged elements and moved strokes must share their samples. Both constant and variable freehand now run in Rust. Input samples are preserved; there is no JS conversion or SVG parsing per pointer frame.

@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     ipc,
     keys::{Action, Bindings},
-    model::{Drag, Scene},
+    model::{Drag, Elements, Scene, ZOOM_STEP},
 };
 use gtk4::prelude::*;
 use gtk4::{
@@ -32,6 +32,7 @@ struct Ui {
     editor_seed: Rc<Cell<Option<u64>>>,
     help: ScrolledWindow,
     roughness_slider: Scale,
+    width_slider: Scale,
     dark_mode: Switch,
     syncing_settings: Rc<Cell<bool>>,
     notice: Label,
@@ -50,9 +51,10 @@ impl Ui {
         self.canvas.set_sensitive(!s.capturing);
         self.syncing_settings.set(true);
         self.roughness_slider.set_value(scene.style.roughness);
-        self.dark_mode.set_active(scene.style.theme == Theme::Dark);
+        self.width_slider.set_value(scene.style.width);
+        self.dark_mode.set_active(scene.theme == Theme::Dark);
         self.syncing_settings.set(false);
-        if scene.style.theme == Theme::Dark {
+        if scene.theme == Theme::Dark {
             self.window.add_css_class("dark");
         } else {
             self.window.remove_css_class("dark");
@@ -61,7 +63,7 @@ impl Ui {
             .set_visible(s.active && s.palette_target.is_some() && !s.capturing);
         if self.palette.is_visible() {
             for (color, label) in self.color_swatches.borrow().iter() {
-                let swatch = display_color(*color, scene.style.theme);
+                let swatch = display_color(*color, scene.theme);
                 let attrs = gtk4::pango::AttrList::new();
                 attrs.insert(gtk4::pango::AttrColor::new_foreground(
                     (swatch.0 * 65535.) as u16,
@@ -82,9 +84,10 @@ impl Ui {
                 "crosshair"
             }));
         if let Some(e) = &scene.editing {
-            if let Geometry::Text { pos, text } = &e.geometry {
-                if self.editor_seed.get() != Some(e.seed) {
-                    self.editor_seed.set(Some(e.seed));
+            if let Geometry::Text { pos, text } = e.geometry() {
+                let style = e.style();
+                if self.editor_seed.get() != Some(e.seed()) {
+                    self.editor_seed.set(Some(e.seed()));
                     self.editor.buffer().set_text(text);
                     self.editor.set_visible(true);
                     self.editor.grab_focus();
@@ -95,8 +98,8 @@ impl Ui {
                 let p = scene.screen(*pos);
                 self.editor.set_margin_start(p.0.max(0.) as i32);
                 self.editor.set_margin_top(p.1.max(0.) as i32);
-                let mut font = gtk4::pango::FontDescription::from_string(&e.style.font);
-                font.set_absolute_size(e.style.font_size * scene.zoom * gtk4::pango::SCALE as f64);
+                let mut font = gtk4::pango::FontDescription::from_string(&style.font);
+                font.set_absolute_size(style.font_size * scene.zoom * gtk4::pango::SCALE as f64);
                 // TextView uses a tag so IME, selection and caret remain native.
                 let buffer = self.editor.buffer();
                 let table = buffer.tag_table();
@@ -106,7 +109,7 @@ impl Ui {
                     tag
                 });
                 tag.set_font_desc(Some(&font));
-                let ink = display_color(e.style.color, e.style.theme);
+                let ink = display_color(style.color, scene.theme);
                 tag.set_foreground_rgba(Some(&gdk::RGBA::new(
                     ink.0 as f32,
                     ink.1 as f32,
@@ -117,9 +120,9 @@ impl Ui {
                 let natural_height =
                     (metrics.ascent() + metrics.descent()) as f64 / gtk4::pango::SCALE as f64;
                 tag.set_line_height(
-                    (e.style.font_size
+                    (style.font_size
                         * scene.zoom
-                        * rsdraw_core::text::metrics(&e.style.font).line_height
+                        * rsdraw_core::text::metrics(&style.font).line_height
                         / natural_height.max(1.)) as f32,
                 );
                 tag.set_pixels_below_lines(0);
@@ -225,13 +228,13 @@ impl Ui {
                 EditText => {
                     if scene.selected.len() == 1 {
                         let i = *scene.selected.first().unwrap();
-                        if matches!(scene.elements[i].geometry, Geometry::Text { .. }) {
+                        if scene.elements[i].text().is_some() {
                             scene.begin_text((0., 0.), Some(i));
                         }
                     }
                 }
-                BrushIncrease => scene.restyle(|s| s.width = (s.width + 1.).min(50.)),
-                BrushDecrease => scene.restyle(|s| s.width = (s.width - 1.).max(0.5)),
+                BrushIncrease => scene.restyle(|s| s.width = (s.width + 1.).min(MAX_WIDTH)),
+                BrushDecrease => scene.restyle(|s| s.width = (s.width - 1.).max(MIN_WIDTH)),
                 FontIncrease => {
                     scene.restyle(|s| s.font_size = (s.font_size * 1.1).round().min(256.))
                 }
@@ -255,24 +258,24 @@ impl Ui {
                         self.canvas.width() as f64 / 2.,
                         self.canvas.height() as f64 / 2.,
                     );
-                    let factor = if a == ZoomIn {
-                        1.2
-                    } else if a == ZoomOut {
-                        1. / 1.2
-                    } else {
-                        1. / scene.zoom
+                    // Excalidraw steps zoom linearly by ZOOM_STEP around the center.
+                    let zoom = match a {
+                        ZoomIn => scene.zoom + ZOOM_STEP,
+                        ZoomOut => scene.zoom - ZOOM_STEP,
+                        _ => 1.,
                     };
-                    scene.zoom_at(factor, p);
+                    scene.zoom_to(zoom, p);
                 }
                 ZoomFit => scene.zoom_fit(self.canvas.width() as f64, self.canvas.height() as f64),
                 NudgeLeft => scene.nudge(-1., 0.),
                 NudgeRight => scene.nudge(1., 0.),
                 NudgeUp => scene.nudge(0., -1.),
                 NudgeDown => scene.nudge(0., 1.),
-                NudgeLeftFast => scene.nudge(-10., 0.),
-                NudgeRightFast => scene.nudge(10., 0.),
-                NudgeUpFast => scene.nudge(0., -10.),
-                NudgeDownFast => scene.nudge(0., 10.),
+                // Excalidraw's ELEMENT_SHIFT_TRANSLATE_AMOUNT.
+                NudgeLeftFast => scene.nudge(-5., 0.),
+                NudgeRightFast => scene.nudge(5., 0.),
+                NudgeUpFast => scene.nudge(0., -5.),
+                NudgeDownFast => scene.nudge(0., 5.),
                 BringForward | SendBackward | BringFront | SendBack => scene.reorder(a),
                 _ => {}
             }
@@ -388,7 +391,7 @@ impl Ui {
                 if let Ok(Some(text)) = result {
                     let mut s = ui.state.borrow_mut();
                     if let Some(e) = &mut s.scene.editing {
-                        if let Geometry::Text { text: current, .. } = &mut e.geometry {
+                        if let Some(current) = e.text_mut() {
                             current.push_str(&text);
                         }
                     } else {
@@ -397,10 +400,7 @@ impl Ui {
                             ui.canvas.height() as f64 / 2.,
                         ));
                         s.scene.begin_text(p, None);
-                        if let Some(Element {
-                            geometry: Geometry::Text { text: current, .. },
-                            ..
-                        }) = &mut s.scene.editing
+                        if let Some(current) = s.scene.editing.as_mut().and_then(Element::text_mut)
                         {
                             *current = text.to_string();
                         }
@@ -413,53 +413,179 @@ impl Ui {
     }
 }
 
+/// Stroke width limits shared by keys, IPC and config validation.
+const MIN_WIDTH: f64 = 0.5;
+const MAX_WIDTH: f64 = 50.;
+/// The F1 slider covers the useful range; keys and IPC go up to MAX_WIDTH.
+const SLIDER_MAX_WIDTH: f64 = 20.;
+/// Pixels per wheel notch in a browser's WheelEvent.deltaY (Chromium).
+const WHEEL_NOTCH_PX: f64 = 100.;
+
+/// Committed elements rasterized once and reused until the scene or view
+/// changes. The surface covers only the painted region of the viewport, not
+/// the whole monitor, and is released while nothing is drawn.
 #[derive(Default)]
 struct BackingCache {
-    elements: Vec<Element>,
+    /// Shared handles: compared by identity, never deep-copied.
+    elements: Elements,
     edit_index: Option<usize>,
+    theme: Option<Theme>,
     pan: Point,
     zoom: f64,
     size: (i32, i32, i32),
-    surface: Option<cairo::ImageSurface>,
+    surface: Option<(cairo::ImageSurface, f64, f64)>,
 }
 impl BackingCache {
+    fn is_current(&self, scene: &Scene, size: (i32, i32, i32)) -> bool {
+        self.size == size
+            && self.edit_index == scene.edit_index
+            && self.theme == Some(scene.theme)
+            && self.pan == scene.pan
+            && self.zoom == scene.zoom
+            && self.elements.len() == scene.elements.len()
+            && self
+                .elements
+                .iter()
+                .zip(&scene.elements)
+                .all(|(a, b)| Rc::ptr_eq(a, b))
+    }
+    /// The device-pixel-aligned screen rectangle holding all visible ink.
+    fn painted_region(scene: &Scene, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+        let ink = scene
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| scene.edit_index != Some(*i))
+            .map(|(_, e)| e.ink_bounds())
+            .reduce(Bounds::union)?;
+        // Antialiasing may touch one device pixel beyond the vector extents.
+        let (x0, y0) = scene.screen((ink.x, ink.y));
+        let (x1, y1) = scene.screen((ink.x + ink.w, ink.y + ink.h));
+        let x0 = ((x0 - 2.).floor() as i32).max(0);
+        let y0 = ((y0 - 2.).floor() as i32).max(0);
+        let x1 = ((x1 + 2.).ceil() as i32).min(w);
+        let y1 = ((y1 + 2.).ceil() as i32).min(h);
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+    }
     fn paint(&mut self, cr: &cairo::Context, scene: &Scene, w: i32, h: i32, scale: i32) {
         if w <= 0 || h <= 0 {
             return;
         }
-        if self.surface.is_none()
-            || self.size != (w, h, scale)
-            || self.elements != scene.elements
-            || self.edit_index != scene.edit_index
-            || self.pan != scene.pan
-            || self.zoom != scene.zoom
-        {
-            let Ok(surface) =
-                cairo::ImageSurface::create(cairo::Format::ARgb32, w * scale, h * scale)
-            else {
-                return;
-            };
-            surface.set_device_scale(scale as f64, scale as f64);
-            if let Ok(context) = cairo::Context::new(&surface) {
-                context.translate(scene.pan.0, scene.pan.1);
+        let size = (w, h, scale);
+        if !self.is_current(scene, size) {
+            // Release the old raster before allocating its replacement.
+            self.surface = None;
+            self.surface = Self::painted_region(scene, w, h).and_then(|(x, y, rw, rh)| {
+                let surface =
+                    cairo::ImageSurface::create(cairo::Format::ARgb32, rw * scale, rh * scale)
+                        .ok()?;
+                surface.set_device_scale(scale as f64, scale as f64);
+                let context = cairo::Context::new(&surface).ok()?;
+                context.translate(scene.pan.0 - x as f64, scene.pan.1 - y as f64);
                 context.scale(scene.zoom, scene.zoom);
                 for (i, e) in scene.elements.iter().enumerate() {
                     if scene.edit_index != Some(i) {
-                        e.draw(&context);
+                        e.draw(&context, scene.theme);
                     }
                 }
-            }
+                drop(context);
+                Some((surface, x as f64, y as f64))
+            });
             self.elements.clone_from(&scene.elements);
             self.edit_index = scene.edit_index;
+            self.theme = Some(scene.theme);
             self.pan = scene.pan;
             self.zoom = scene.zoom;
-            self.size = (w, h, scale);
-            self.surface = Some(surface);
+            self.size = size;
         }
-        if let Some(surface) = &self.surface {
-            let _ = cr.set_source_surface(surface, 0., 0.);
+        if let Some((surface, x, y)) = &self.surface {
+            let _ = cr.set_source_surface(surface, *x, *y);
             let _ = cr.paint();
         }
+    }
+}
+
+/// Excalidraw's selection overlay (interactiveScene.ts): a solid border per
+/// selected element, a dashed common box for multiple elements, and the
+/// bottom-right transform handle, which is the one rsdraw supports.
+fn draw_selection(cr: &cairo::Context, scene: &Scene) {
+    let z = scene.zoom;
+    // The themes' --color-selection.
+    let selection = parse_color(if scene.theme == Theme::Dark {
+        "#b4b0ff"
+    } else {
+        "#6965db"
+    })
+    .unwrap();
+    let padding = 4. / z;
+    cr.set_line_width(1. / z);
+    source(cr, selection);
+    for b in scene
+        .selected
+        .iter()
+        .filter_map(|&i| scene.elements.get(i))
+        .map(|e| e.bounds())
+    {
+        cr.rectangle(
+            b.x - padding,
+            b.y - padding,
+            b.w + 2. * padding,
+            b.h + 2. * padding,
+        );
+        let _ = cr.stroke();
+    }
+    if scene.selected.len() > 1 {
+        if let Some(b) = scene.selection_bounds() {
+            cr.set_dash(&[2. / z], 0.);
+            cr.rectangle(
+                b.x - padding,
+                b.y - padding,
+                b.w + 2. * padding,
+                b.h + 2. * padding,
+            );
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.);
+        }
+    }
+    if let Some(h) = scene.resize_handle() {
+        let r = 2. / z;
+        cr.new_sub_path();
+        cr.arc(h.x + h.w - r, h.y + r, r, -std::f64::consts::FRAC_PI_2, 0.);
+        cr.arc(
+            h.x + h.w - r,
+            h.y + h.h - r,
+            r,
+            0.,
+            std::f64::consts::FRAC_PI_2,
+        );
+        cr.arc(
+            h.x + r,
+            h.y + h.h - r,
+            r,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+        );
+        cr.arc(
+            h.x + r,
+            h.y + r,
+            r,
+            std::f64::consts::PI,
+            1.5 * std::f64::consts::PI,
+        );
+        cr.close_path();
+        source(cr, display_color((1., 1., 1., 1.), scene.theme));
+        let _ = cr.fill_preserve();
+        source(cr, selection);
+        let _ = cr.stroke();
+    }
+    if let Some(Drag::Marquee { origin, end, .. }) = &scene.drag {
+        let b = Bounds::between(*origin, *end);
+        let offset = 0.5 / z;
+        cr.rectangle(b.x + offset, b.y + offset, b.w, b.h);
+        source(cr, display_color((0., 0., 200. / 255., 0.04), scene.theme));
+        let _ = cr.fill_preserve();
+        source(cr, selection);
+        let _ = cr.stroke();
     }
 }
 
@@ -576,6 +702,25 @@ fn build_ui(app: &Application, config: &Config) -> Option<Ui> {
         &help_content,
         "Adjusts outlines and fills for new and selected shapes.",
     );
+    let width_label = Label::with_mnemonic("Stroke _thickness");
+    width_label.set_halign(Align::Start);
+    help_content.append(&width_label);
+    let width_slider = Scale::with_range(Orientation::Horizontal, MIN_WIDTH, SLIDER_MAX_WIDTH, 0.5);
+    width_slider.set_digits(1);
+    width_slider.set_draw_value(true);
+    width_slider.set_value_pos(gtk4::PositionType::Top);
+    width_slider.set_hexpand(true);
+    width_slider.set_value(config.drawing.default_width);
+    // Excalidraw's stroke width presets.
+    for (value, label) in [(1., "Thin"), (2., "Bold"), (4., "Extra bold")] {
+        width_slider.add_mark(value, gtk4::PositionType::Bottom, Some(label));
+    }
+    width_label.set_mnemonic_widget(Some(&width_slider));
+    help_content.append(&width_slider);
+    caption(
+        &help_content,
+        "Line width for new and selected shapes, strokes and arrows. [ and ] also adjust it.",
+    );
     caption(&help_content, "Keyboard shortcuts");
     for (keys, label) in config.help_lines() {
         let row = GtkBox::new(Orientation::Horizontal, 12);
@@ -636,6 +781,7 @@ fn build_ui(app: &Application, config: &Config) -> Option<Ui> {
         editor_seed: Rc::new(Cell::new(None)),
         help,
         roughness_slider: roughness_slider.clone(),
+        width_slider: width_slider.clone(),
         dark_mode: dark_mode.clone(),
         syncing_settings: Rc::new(Cell::new(false)),
         notice,
@@ -657,7 +803,20 @@ fn build_ui(app: &Application, config: &Config) -> Option<Ui> {
             ui.state
                 .borrow_mut()
                 .scene
-                .restyle(|style| style.roughness = slider.value());
+                .restyle_live("roughness", |style| style.roughness = slider.value());
+            ui.refresh();
+        });
+    }
+    {
+        let ui = ui.clone();
+        width_slider.connect_value_changed(move |slider| {
+            if ui.syncing_settings.get() {
+                return;
+            }
+            ui.state
+                .borrow_mut()
+                .scene
+                .restyle_live("width", |style| style.width = slider.value());
             ui.refresh();
         });
     }
@@ -743,39 +902,10 @@ fn build_ui(app: &Application, config: &Config) -> Option<Ui> {
             cr.translate(scene.pan.0, scene.pan.1);
             cr.scale(scene.zoom, scene.zoom);
             if let Some(e) = &scene.preview {
-                e.draw(cr);
+                e.draw(cr, scene.theme);
             }
-            if s.capturing {
-                let _ = cr.restore();
-                return;
-            }
-            if let Some(b) = scene.selection_bounds() {
-                cr.set_source_rgb(0.41, 0.33, 0.9);
-                cr.set_line_width(1. / scene.zoom);
-                cr.set_dash(&[4. / scene.zoom, 3. / scene.zoom], 0.);
-                cr.rectangle(
-                    b.x - 4. / scene.zoom,
-                    b.y - 4. / scene.zoom,
-                    b.w + 8. / scene.zoom,
-                    b.h + 8. / scene.zoom,
-                );
-                let _ = cr.stroke();
-                cr.set_dash(&[], 0.);
-                let r = 4. / scene.zoom;
-                cr.rectangle(b.x + b.w - r, b.y + b.h - r, 2. * r, 2. * r);
-                cr.set_source_rgb(1., 1., 1.);
-                let _ = cr.fill_preserve();
-                cr.set_source_rgb(0.41, 0.33, 0.9);
-                let _ = cr.stroke();
-            }
-            if let Some(Drag::Marquee { origin, end, .. }) = &scene.drag {
-                let b = Bounds::between(*origin, *end);
-                cr.rectangle(b.x, b.y, b.w, b.h);
-                cr.set_source_rgba(0.41, 0.33, 0.9, 0.12);
-                let _ = cr.fill_preserve();
-                cr.set_source_rgba(0.41, 0.33, 0.9, 0.8);
-                cr.set_line_width(1. / scene.zoom);
-                let _ = cr.stroke();
+            if !s.capturing {
+                draw_selection(cr, scene);
             }
             let _ = cr.restore();
         });
@@ -785,14 +915,15 @@ fn build_ui(app: &Application, config: &Config) -> Option<Ui> {
         editor.buffer().connect_changed(move |buffer| {
             // refresh() can set the buffer while it holds an immutable state borrow.
             let updated = if let Ok(mut s) = ui.state.try_borrow_mut() {
-                if let Some(Element {
-                    geometry: Geometry::Text { text, .. },
-                    ..
-                }) = &mut s.scene.editing
-                {
-                    *text = buffer
-                        .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                        .to_string();
+                let current = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                if let Some(e) = &mut s.scene.editing {
+                    if e.text() != Some(current.as_str()) {
+                        if let Some(text) = e.text_mut() {
+                            *text = current;
+                        }
+                    }
                 }
                 true
             } else {
@@ -872,8 +1003,7 @@ fn build_ui(app: &Application, config: &Config) -> Option<Ui> {
                 let mut s = ui.state.borrow_mut();
                 let p = s.scene.world((x, y));
                 let hit = s.scene.hit(p);
-                let text =
-                    hit.filter(|&i| matches!(s.scene.elements[i].geometry, Geometry::Text { .. }));
+                let text = hit.filter(|&i| s.scene.elements[i].text().is_some());
                 if text.is_some() || hit.is_none() {
                     s.scene.cancel_drag();
                     s.scene.begin_text(p, text);
@@ -957,18 +1087,35 @@ fn build_ui(app: &Application, config: &Config) -> Option<Ui> {
         let ui = ui.clone();
         scroll.connect_scroll(move |ctrl, dx, dy| {
             let mut s = ui.state.borrow_mut();
-            if ctrl
-                .current_event_state()
-                .contains(gdk::ModifierType::CONTROL_MASK)
-            {
+            // Excalidraw consumes browser wheel deltas in CSS pixels. A wheel
+            // notch is ~100 px there; touchpads already report surface pixels.
+            let unit = if ctrl.unit() == gdk::ScrollUnit::Wheel {
+                WHEEL_NOTCH_PX
+            } else {
+                1.
+            };
+            let (dx, dy) = (dx * unit, dy * unit);
+            let mods = ctrl.current_event_state();
+            let zoom_modifier =
+                mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            if dy != 0. && !shift && zoom_modifier {
                 let p = ctrl.current_event().and_then(|e| e.position()).unwrap_or((
                     ui.canvas.width() as f64 / 2.,
                     ui.canvas.height() as f64 / 2.,
                 ));
-                s.scene.zoom_at((-dy * 0.12).exp(), p);
+                s.scene.zoom_by_wheel(dy, p);
+            } else if shift {
+                // Shift pans horizontally; Ctrl+Shift pans vertically.
+                let delta = if dy != 0. { dy } else { dx };
+                if zoom_modifier {
+                    s.scene.pan.1 -= delta;
+                } else {
+                    s.scene.pan.0 -= delta;
+                }
             } else {
-                s.scene.pan.0 -= dx * 30.;
-                s.scene.pan.1 -= dy * 30.;
+                s.scene.pan.0 -= dx;
+                s.scene.pan.1 -= dy;
             }
             drop(s);
             ui.refresh();
@@ -1088,7 +1235,7 @@ fn handle_ipc(command: &str, ui: &Ui) -> String {
         }
         "width" | "font-size" | "roughness" => {
             let (min, max) = match name {
-                "width" => (0.5, 50.),
+                "width" => (MIN_WIDTH, MAX_WIDTH),
                 "font-size" => (6., 256.),
                 _ => (0., 3.),
             };
@@ -1180,14 +1327,14 @@ mod tests {
             style.fill = style.color;
             style.fill_style = FillStyle::Solid;
             style.roughness = 0.;
-            state.scene.elements.push(Element::new(
+            state.scene.elements.push(Rc::new(Element::new(
                 Geometry::Shape {
                     tool: Tool::Rectangle,
                     start: (w / 2. - 100., h / 2. - 100.),
                     end: (w / 2. + 100., h / 2. + 100.),
                 },
                 style,
-            ));
+            )));
             state.scene.selected = [0].into();
         }
         ui.action(Action::Help);
@@ -1337,7 +1484,8 @@ mod tests {
         assert!(ui.editor.is_visible());
         ui.editor.buffer().set_text("p r s — Ελληνικά\nsecond line");
         assert!(
-            matches!(&ui.state.borrow().scene.editing.as_ref().unwrap().geometry,Geometry::Text{text,..} if text=="p r s — Ελληνικά\nsecond line")
+            ui.state.borrow().scene.editing.as_ref().unwrap().text()
+                == Some("p r s — Ελληνικά\nsecond line")
         );
         // A new text placement must not keep the previous editor's buffer.
         ui.state.borrow_mut().scene.begin_text((500., 400.), None);
@@ -1369,14 +1517,14 @@ mod tests {
             let style = state.scene.style.clone();
             let roughness = style.roughness;
             let index = state.scene.elements.len();
-            state.scene.elements.push(Element::new(
+            state.scene.elements.push(Rc::new(Element::new(
                 Geometry::Shape {
                     tool: Tool::Rectangle,
                     start: (40., 40.),
                     end: (180., 120.),
                 },
                 style,
-            ));
+            )));
             state.scene.selected = [index].into();
             (index, roughness)
         };
@@ -1384,14 +1532,7 @@ mod tests {
         assert!(ui.help.is_visible());
         assert!(ui.dark_mode.is_active());
         ui.dark_mode.set_active(false);
-        assert_eq!(ui.state.borrow().scene.style.theme, Theme::Light);
-        assert!(ui
-            .state
-            .borrow()
-            .scene
-            .elements
-            .iter()
-            .all(|e| e.style.theme == Theme::Light));
+        assert_eq!(ui.state.borrow().scene.theme, Theme::Light);
         assert!(!ui.window.has_css_class("dark"));
         assert_eq!(handle_ipc("theme dark", &ui), "OK");
         assert!(ui.dark_mode.is_active());
@@ -1399,29 +1540,41 @@ mod tests {
         assert_eq!(ui.roughness_slider.value(), original_roughness);
         ui.roughness_slider.set_value(2.4);
         assert_eq!(ui.state.borrow().scene.style.roughness, 2.4);
-        assert_eq!(ui.state.borrow().scene.elements[index].style.roughness, 2.4);
         assert_eq!(
-            ui.state.borrow().scene.elements[index].style.theme,
-            Theme::Dark
+            ui.state.borrow().scene.elements[index].style().roughness,
+            2.4
         );
+        assert_eq!(ui.state.borrow().scene.theme, Theme::Dark);
         ui.action(Action::Cancel);
         assert!(!ui.help.is_visible());
         ui.action(Action::Undo);
         assert_eq!(
-            ui.state.borrow().scene.elements[index].style.roughness,
+            ui.state.borrow().scene.elements[index].style().roughness,
             original_roughness
         );
         ui.action(Action::Redo);
-        assert_eq!(ui.state.borrow().scene.elements[index].style.roughness, 2.4);
+        assert_eq!(
+            ui.state.borrow().scene.elements[index].style().roughness,
+            2.4
+        );
         // Programmatic refresh must sync the control without reentering the
         // scene borrow or applying its value to the selection a second time.
         ui.state.borrow_mut().scene.selected = [index].into();
         assert_eq!(handle_ipc("roughness 0", &ui), "OK");
         assert_eq!(ui.roughness_slider.value(), 0.);
         ui.action(Action::Undo);
-        assert_eq!(ui.state.borrow().scene.elements[index].style.roughness, 2.4);
+        assert_eq!(
+            ui.state.borrow().scene.elements[index].style().roughness,
+            2.4
+        );
         ui.action(Action::Help);
         assert_eq!(ui.roughness_slider.value(), 0.);
+        ui.state.borrow_mut().scene.selected = [index].into();
+        ui.width_slider.set_value(6.);
+        assert_eq!(ui.state.borrow().scene.elements[index].style().width, 6.);
+        assert_eq!(ui.state.borrow().scene.style.width, 6.);
+        assert_eq!(handle_ipc("width 3", &ui), "OK");
+        assert_eq!(ui.width_slider.value(), 3.);
         ui.action(Action::Help);
         assert!(!ui.help.is_visible());
         assert_eq!(handle_ipc("toggle", &ui), "OK");

@@ -8,6 +8,10 @@ The drawing engine follows Excalidraw's shape and text rendering rules through n
 
 Requires a Wayland compositor with `wlr-layer-shell` support, such as Hyprland or Sway. Drawings and undo history stay in memory for the running session; saving/loading scenes and Excalidraw file import/export are not implemented. See [how it works](#how-it-works) for the architecture and rendering pipeline.
 
+## Install
+
+On Arch Linux and derivatives, install [`rsdraw` from the AUR](https://aur.archlinux.org/packages/rsdraw), for example with `yay -S rsdraw` or `paru -S rsdraw`. pacman installs everything it needs, including GTK4, gtk4-layer-shell and grim. You still need a compositor with wlr-layer-shell support (Hyprland, Sway, river, niri, KDE Plasma); GNOME is not supported.
+
 ## Build and run
 
 System dependencies: GTK4 4.12+, gtk4-layer-shell, Cairo, Pango/PangoCairo, Fontconfig, and a Rust toolchain. The bundled font does not need to be installed system-wide. Install `grim` to enable desktop screenshots with `Ctrl+S`.
@@ -39,6 +43,8 @@ Letters mean an unmodified key, not Shift+letter. Start drawing immediately with
 `Ctrl+Z` undoes, `Ctrl+Shift+Z` / `Ctrl+Y` redoes, and `Ctrl+Delete` clears (undoable). `?` / `F1` opens help generated from your actual config. `S` opens the stroke color palette; `G` opens the fill color picker. `Ctrl+Q` exits. See [all controls](docs/CONTROLS.md).
 
 Open `F1` and adjust **Sloppiness** to change shape roughness from `0` (clean) to `3` (very rough). It updates new drawing defaults and selected shapes immediately. Use the mouse or arrow keys; `Escape` or `F1` closes the menu. The setting lasts for the session; edit `drawing.roughness` in your config to change the startup default.
+
+The **Stroke thickness** slider below it sets line width from `0.5` to `20` px, marked at Excalidraw's Thin (1), Bold (2) and Extra bold (4) presets. Like Sloppiness, it changes new drawing defaults and the selection immediately, and one drag of the slider is one undo step. `[` / `]` and `rsdraw width` reach up to 50 px; edit `drawing.default_width` for the startup default.
 
 Use the **Dark mode** switch in `F1` to toggle light/dark drawing colors and menu panels immediately. To choose the startup theme, set the following in your config:
 
@@ -141,7 +147,7 @@ The application begins in drawing mode. When `rsdraw toggle` switches to passthr
 
 ### 3. Input becomes an editable scene
 
-[`Scene`](src/model.rs) holds the committed elements, current tool and style, selected elements, unfinished preview, text being edited, pan/zoom, and undo/redo stacks. Each drawable element stores its own geometry, style, and seed. Geometry is either a shape with start/end points, a sequence of freehand points, or text with a position.
+[`Scene`](src/model.rs) holds the committed elements, current tool and style, selected elements, unfinished preview, text being edited, pan/zoom, and undo/redo stacks. Each drawable element stores its own geometry, style, and seed. Geometry is either a shape with start/end points, freehand points relative to an origin (as Excalidraw stores freedraw points), or text with a position. The theme is a view setting of the scene, like Excalidraw's `appState.theme`, rather than part of each element.
 
 Pointer positions arrive in screen coordinates and are converted into scene coordinates:
 
@@ -187,16 +193,16 @@ The bundled Excalifont subsets are written to the user's cache directory and reg
 
 There are two levels of caching:
 
-- **Element paths:** the core reuses generated geometry while the element's geometry, seed, and path-affecting style stay the same. History clones share these cached paths. Changing ink color or theme can reuse the geometry; changing width, roughness, or fill structure requires regeneration.
-- **Committed scene surface:** the application paints committed elements into a Cairo image surface. It rebuilds that surface when the elements, edited-text index, pan, zoom, window size, or display scale change. An unchanged surface can be painted again without drawing every element individually.
+- **Element paths:** each element caches its generated path operations, line-box size, and painted extents relative to its origin. Moving an element keeps them; changing its geometry, width, roughness, or fill structure regenerates them, while ink color and theme changes reuse them. Path operations are stored inline (no per-operation allocation), and the freehand outline is not kept beside its filled path.
+- **Committed scene surface:** the application paints committed elements into a Cairo image surface covering only the part of the viewport that contains ink, and keeps no surface while nothing is drawn. It rebuilds the surface when an element, the edited-text index, theme, pan, zoom, window size, or display scale changes. Changes are detected by element identity, so the check does not copy or compare the scene.
 
 The live preview, selection outline, resize handle, and selection marquee are drawn above the cached scene. During an ordinary drawing drag, this lets the app update the preview without repainting all committed elements. GTK coalesces queued redraw requests.
 
-Colors are applied when paths or text are painted. Dark mode uses the reference's `invert(93%) hue-rotate(180deg)` color transform while retaining alpha. Theme changes also update existing elements and history snapshots so undo does not unexpectedly bring back the previous theme.
+Colors are applied when paths or text are painted. Dark mode uses the reference's `invert(93%) hue-rotate(180deg)` color transform while retaining alpha. Because the theme belongs to the view, undo never brings back a previous theme and a theme change copies nothing.
 
 ### 8. Undo, configuration, and external commands
 
-Scene history stores snapshots of committed elements, with up to 100 undo entries. Completed drawing, moving, resizing, erasing, styling, and clearing operations are recorded as edits. An entire eraser drag is one undo step. Undo/redo restores element state, and making a new edit clears the redo stack. The scene and its history are discarded when the process exits. Screenshots saved with `Ctrl+S` remain on disk.
+Scene history stores snapshots of committed elements, with up to 100 undo entries. Elements are reference-counted and copy-on-write: a snapshot shares every element the edit did not change, and moved freehand strokes share their samples, so history costs little more than the elements that actually changed. Completed drawing, moving, resizing, erasing, styling, and clearing operations are recorded as edits. An entire eraser drag is one undo step. Undo/redo restores element state, and making a new edit clears the redo stack. The scene and its history are discarded when the process exits. Screenshots saved with `Ctrl+S` remain on disk.
 
 Configuration supplies startup defaults and keyboard bindings. Each element keeps its own style; changing drawing defaults does not restyle unselected existing elements. Style actions also apply to the current selection or text being edited. Bindings are validated for errors and conflicts, and the help view is generated from the loaded configuration.
 

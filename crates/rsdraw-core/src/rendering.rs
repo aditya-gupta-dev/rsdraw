@@ -53,7 +53,6 @@ pub fn generate_request(request: &Request) -> Result<RenderData, String> {
     }
     Ok(RenderData {
         drawables: crate::rough::generate(request)?,
-        outline: vec![],
     })
 }
 
@@ -81,23 +80,19 @@ pub fn freehand(
     {
         return Err("non-finite freehand outline".into());
     }
-    Ok(freehand_path(outline))
+    Ok(freehand_path(&outline))
 }
-fn freehand_path(outline: Vec<[f64; 2]>) -> RenderData {
+/// The outline itself is not retained: the filled path is all that is drawn
+/// and hit-tested, so keeping both would double a stroke's cached memory.
+fn freehand_path(outline: &[[f64; 2]]) -> RenderData {
     use crate::freehand::trim_coordinate as trim;
     if outline.is_empty() {
-        return RenderData {
-            drawables: vec![],
-            outline,
-        };
+        return RenderData { drawables: vec![] };
     }
     let first = [trim(outline[0][0]), trim(outline[0][1])];
     let mut from = first;
     let mut ops = Vec::with_capacity(outline.len() + 2);
-    ops.push(Op {
-        op: "move".into(),
-        data: first.to_vec(),
-    });
+    ops.push(Op::Move(first));
     for (i, control) in outline.iter().enumerate() {
         let next = outline[(i + 1) % outline.len()];
         let end = [
@@ -105,33 +100,26 @@ fn freehand_path(outline: Vec<[f64; 2]>) -> RenderData {
             trim((control[1] + next[1]) / 2.),
         ];
         let control = [trim(control[0]), trim(control[1])];
-        ops.push(Op {
-            op: "bcurveTo".into(),
-            data: vec![
-                from[0] + 2. * (control[0] - from[0]) / 3.,
-                from[1] + 2. * (control[1] - from[1]) / 3.,
-                end[0] + 2. * (control[0] - end[0]) / 3.,
-                end[1] + 2. * (control[1] - end[1]) / 3.,
-                end[0],
-                end[1],
-            ],
-        });
+        ops.push(Op::Curve([
+            from[0] + 2. * (control[0] - from[0]) / 3.,
+            from[1] + 2. * (control[1] - from[1]) / 3.,
+            end[0] + 2. * (control[0] - end[0]) / 3.,
+            end[1] + 2. * (control[1] - end[1]) / 3.,
+            end[0],
+            end[1],
+        ]));
         from = end;
     }
-    ops.push(Op {
-        op: "lineTo".into(),
-        data: first.to_vec(),
-    });
+    ops.push(Op::Line(first));
     RenderData {
-        outline,
         drawables: vec![Drawable {
-            shape: "path".into(),
+            shape: Shape::Path,
             sets: vec![OpSet {
-                r#type: "fillPath".into(),
+                r#type: SetKind::FillPath,
                 ops,
             }],
             options: Options {
-                stroke: "none".into(),
+                stroke: Stroke::None,
                 stroke_width: 1.,
                 fill_weight: -1.,
                 stroke_line_dash: vec![],
@@ -143,29 +131,104 @@ fn freehand_path(outline: Vec<[f64; 2]>) -> RenderData {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RenderData {
     pub drawables: Vec<Drawable>,
-    #[serde(default)]
-    pub outline: Vec<[f64; 2]>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shape {
+    Rectangle,
+    Polygon,
+    Ellipse,
+    Path,
+    Curve,
+    LinearPath,
+    Line,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SetKind {
+    Path,
+    FillPath,
+    FillSketch,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Stroke {
+    /// RoughJS's placeholder ink; the element's color is applied when painting.
+    #[serde(rename = "#000000")]
+    Ink,
+    #[serde(rename = "none")]
+    None,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Drawable {
-    pub shape: String,
+    pub shape: Shape,
     pub sets: Vec<OpSet>,
     pub options: Options,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OpSet {
-    pub r#type: String,
+    pub r#type: SetKind,
     pub ops: Vec<Op>,
 }
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Op {
-    pub op: String,
-    pub data: Vec<f64>,
+/// One RoughJS path operation, stored inline: no per-operation heap data.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Op {
+    Move([f64; 2]),
+    Line([f64; 2]),
+    Curve([f64; 6]),
+}
+impl Op {
+    pub fn data(&self) -> &[f64] {
+        match self {
+            Op::Move(d) | Op::Line(d) => d,
+            Op::Curve(d) => d,
+        }
+    }
+    pub fn end(&self) -> [f64; 2] {
+        match *self {
+            Op::Move(p) | Op::Line(p) => p,
+            Op::Curve(d) => [d[4], d[5]],
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Op::Move(_) => "move",
+            Op::Line(_) => "lineTo",
+            Op::Curve(_) => "bcurveTo",
+        }
+    }
+}
+/// Serialized in RoughJS's `{ op, data }` form used by the reference fixtures.
+#[derive(Deserialize, Serialize)]
+struct RawOp {
+    op: String,
+    data: Vec<f64>,
+}
+impl Serialize for Op {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RawOp {
+            op: self.name().into(),
+            data: self.data().to_vec(),
+        }
+        .serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Op {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let raw = RawOp::deserialize(deserializer)?;
+        let d = &raw.data;
+        Ok(match (raw.op.as_str(), d.len()) {
+            ("move", 2) => Op::Move([d[0], d[1]]),
+            ("lineTo", 2) => Op::Line([d[0], d[1]]),
+            ("bcurveTo", 6) => Op::Curve([d[0], d[1], d[2], d[3], d[4], d[5]]),
+            (op, n) => return Err(D::Error::custom(format!("unsupported op {op}/{n}"))),
+        })
+    }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
-    pub stroke: String,
+    pub stroke: Stroke,
     pub stroke_width: f64,
     pub fill_weight: f64,
     #[serde(default)]
@@ -211,12 +274,10 @@ mod tests {
                 for set in &d.sets {
                     cr.new_path();
                     for op in &set.ops {
-                        let p = &op.data;
-                        match op.op.as_str() {
-                            "move" => cr.move_to(p[0], p[1]),
-                            "lineTo" => cr.line_to(p[0], p[1]),
-                            "bcurveTo" => cr.curve_to(p[0], p[1], p[2], p[3], p[4], p[5]),
-                            _ => unreachable!(),
+                        match *op {
+                            Op::Move(p) => cr.move_to(p[0], p[1]),
+                            Op::Line(p) => cr.line_to(p[0], p[1]),
+                            Op::Curve(p) => cr.curve_to(p[0], p[1], p[2], p[3], p[4], p[5]),
                         }
                     }
                     cr.fill().unwrap();
@@ -244,9 +305,14 @@ mod tests {
             )
             .unwrap();
             let expected: RenderData = serde_json::from_value(fixture["expected"].clone()).unwrap();
+            let outline = if r["variability"] == "variable" {
+                crate::variable_freehand::outline(&points, r["strokeWidth"].as_f64().unwrap())
+            } else {
+                crate::freehand::outline(&points, r["strokeWidth"].as_f64().unwrap())
+            };
             close(
-                &serde_json::json!(actual.outline),
-                &serde_json::json!(expected.outline),
+                &serde_json::json!(outline),
+                &fixture["expected"]["outline"],
                 "native outline",
             );
             assert!(

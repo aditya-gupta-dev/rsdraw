@@ -29,7 +29,7 @@ Press letter shortcuts without Shift unless shown. Tools stay active by default,
 - Select with `V`: click an outline (or the inside of a filled shape/text), Shift+click to add/remove, or drag a selection rectangle around entire elements.
 - Drag a selection to move it. Shift constrains movement to one axis; Alt+drag duplicates. Drag the lower-right selection handle to resize; Shift preserves the selection's aspect ratio. Text scales uniformly.
 - Drag with the eraser to remove touched elements. One drag is one undoable change.
-- `H`, Space+drag, or middle-button drag pans. Wheel scroll pans; Ctrl+wheel zooms around the pointer.
+- `H`, Space+drag, or middle-button drag pans. Wheel scroll pans; Shift+wheel pans horizontally (Ctrl+Shift+wheel vertically); Ctrl+wheel zooms around the pointer, as in Excalidraw. A mouse-wheel notch counts as 100 px; touchpads scroll by their reported distance.
 - `T`, then click, starts native multiline text input. Enter/Shift+Enter inserts a newline. Escape/Ctrl+Enter commits. Click elsewhere to finish. Double-click existing text, or select it and press Enter, to edit.
 - While editing, native cursor movement, selection, clipboard shortcuts, Unicode, and input methods belong to the text editor. Tool/color shortcuts cannot intercept typed letters.
 
@@ -47,11 +47,11 @@ Press letter shortcuts without Shift unless shown. Tools stay active by default,
 | Copy / cut / paste elements in this session | `Ctrl+C`, `Ctrl+X`, `Ctrl+V` |
 | Edit selected text | `Enter` |
 | Cancel drag / deselect / selection tool | `Escape` |
-| Move selection | Arrow keys; Shift moves 10 pixels |
+| Move selection | Arrow keys move 1 pixel; Shift moves 5 pixels (Excalidraw's amounts) |
 | Bring forward / send backward | `Ctrl+]`, `Ctrl+[` |
 | Bring to front / send to back | `Ctrl+Shift+]`, `Ctrl+Shift+[` |
 
-Undo/redo records complete edits, including eraser drags, resizing, styling, and clearing. History retains up to 100 scene changes. Cancelling an in-progress drag restores the scene. Copy/paste of shapes uses an internal session clipboard; when that is empty, Ctrl+V pastes system clipboard text as an annotation. During text editing, clipboard operations use the system clipboard normally.
+Undo/redo records complete edits, including eraser drags, resizing, styling, and clearing. History retains up to 100 scene changes. Duplicates (`Ctrl+D`, Alt+drag, paste) get a new sketch seed, as in Excalidraw. Cancelling an in-progress drag restores the scene. Copy/paste of shapes uses an internal session clipboard; when that is empty, Ctrl+V pastes system clipboard text as an annotation. During text editing, clipboard operations use the system clipboard normally.
 
 ## Appearance and navigation
 
@@ -62,8 +62,8 @@ Undo/redo records complete edits, including eraser drags, resizing, styling, and
 | Red / green / blue / yellow / white / orange | `Alt+1` through `Alt+6` |
 | Stroke width decrease / increase | `[`, `]` |
 | Font size decrease / increase | `Ctrl+Shift+,`, `Ctrl+Shift+.` |
-| Zoom in / out / reset | `Ctrl++` or `Ctrl+=`, `Ctrl+-`, `Ctrl+0` |
-| Zoom to fit | `Shift+1` |
+| Zoom in / out / reset (10% steps, 10%–3000%) | `Ctrl++` or `Ctrl+=`, `Ctrl+-`, `Ctrl+0` |
+| Zoom to fit (never past 100%) | `Shift+1` |
 | Help | `?`, `F1` |
 | Quit | `Ctrl+Q` |
 
@@ -72,6 +72,8 @@ Choose `theme = "dark"` (default) for dark desktops, or `theme = "light"` for li
 Color and size commands affect the active defaults and selected elements. Stroke width and font size are independent. Set roughness, font family, fills, and stroke styles in the [config](CONFIGURATION.md) or through the [IPC commands](../README.md#commands).
 
 The **Sloppiness** slider at the top of the `F1` / `?` menu adjusts roughness from `0` (clean) to `3` (very rough), in steps of `0.1`. Changes apply immediately to drawing defaults and selected shapes; text and freehand appearance are unaffected. Drag the slider or use arrow keys, then close the menu with `Escape` or `F1`. Changes to selected elements can be undone after closing the menu. The slider follows the current session setting, including updates made with `rsdraw roughness`; it does not rewrite your config.
+
+The **Stroke thickness** slider below it sets line width for new drawings and the selection, from `0.5` to `20` in steps of `0.5`, with marks at Excalidraw's Thin (1), Bold (2) and Extra bold (4). One slider drag, like one Sloppiness drag, is a single undo step. `[` / `]` and `rsdraw width` go up to 50; above 20 the slider stays at its end.
 
 `Ctrl+S` saves a PNG to your Pictures/Screenshots folder, with a timestamp and no overwriting. It includes the desktop beneath the annotations, hides menus and selection handles, and commits active text first. The shortcut also works from F1 and the text editor. Saving requires `grim`; an on-screen message reports the saved path or error.
 

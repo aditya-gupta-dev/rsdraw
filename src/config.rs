@@ -37,9 +37,11 @@ impl Default for DrawingConfig {
     fn default() -> Self {
         Self {
             default_color: "#1e1e1e".into(),
-            default_width: 3.0,
+            // Excalidraw's DEFAULT_ELEMENT_PROPS and DEFAULT_FONT_SIZE; the
+            // bundled config/default.toml states the same values.
+            default_width: 2.0,
             font_family: "Excalifont".into(),
-            font_size: 24.0,
+            font_size: 20.0,
             roughness: 1.0,
             fill_color: "transparent".into(),
             fill_style: FillStyle::Solid,
@@ -175,6 +177,15 @@ mod tests {
                 .theme,
             Theme::Dark
         );
+    }
+    #[test]
+    fn omitted_drawing_settings_use_the_bundled_defaults() {
+        let partial = Config::parse("[drawing]\ntheme='light'").unwrap().drawing;
+        let bundled = Config::default().drawing;
+        assert_eq!(partial.default_width, bundled.default_width);
+        assert_eq!(partial.font_size, bundled.font_size);
+        assert_eq!(partial.fill_style, bundled.fill_style);
+        assert_eq!(partial.roughness, bundled.roughness);
     }
     #[test]
     fn explicit_keys_override_inherited_shortcuts() {

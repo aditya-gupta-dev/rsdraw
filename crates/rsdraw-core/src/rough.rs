@@ -1,7 +1,7 @@
 //! Native port of the RoughJS 4.6.4 operations used by Excalidraw.
 //! Copyright (c) 2017 Preet Shihn, MIT; see assets/vendor/roughjs-LICENSE.txt.
 //! Seed consumption and arithmetic order are part of the rendering contract.
-use crate::rendering::{Drawable, Op, OpSet, Options, Request};
+use crate::rendering::{Drawable, Op, OpSet, Options, Request, SetKind, Shape, Stroke};
 use std::f64::consts::PI;
 type Point = [f64; 2];
 
@@ -80,7 +80,7 @@ impl Rough {
                 a[1] + self.gain_offset(jitter, gain),
             ]
         };
-        let data = vec![
+        let data = [
             mx + a[0] + (b[0] - a[0]) * divergence + self.gain_offset(jitter, gain),
             my + a[1] + (b[1] - a[1]) * divergence + self.gain_offset(jitter, gain),
             mx + a[0] + 2. * (b[0] - a[0]) * divergence + self.gain_offset(jitter, gain),
@@ -96,7 +96,7 @@ impl Rough {
                 self.gain_offset(jitter, gain)
             },
         ];
-        vec![op("move", start.to_vec()), op("bcurveTo", data)]
+        vec![Op::Move(start), Op::Curve(data)]
     }
     fn double_line(&mut self, a: Point, b: Point, filling: bool) -> Vec<Op> {
         let mut ops = self.line(a, b, false);
@@ -129,18 +129,15 @@ impl Rough {
             } else {
                 [p[4] + self.offset(jitter), p[5] + self.offset(jitter)]
             };
-            ops.push(op("move", start.to_vec()));
-            ops.push(op(
-                "bcurveTo",
-                vec![
-                    p[0] + self.offset(jitter),
-                    p[1] + self.offset(jitter),
-                    p[2] + self.offset(jitter),
-                    p[3] + self.offset(jitter),
-                    end[0],
-                    end[1],
-                ],
-            ));
+            ops.push(Op::Move(start));
+            ops.push(Op::Curve([
+                p[0] + self.offset(jitter),
+                p[1] + self.offset(jitter),
+                p[2] + self.offset(jitter),
+                p[3] + self.offset(jitter),
+                end[0],
+                end[1],
+            ]));
         }
         ops
     }
@@ -148,18 +145,16 @@ impl Rough {
         let mut current = [0., 0.];
         let mut ops = Vec::new();
         for segment in segments {
-            let d = &segment.data;
-            match segment.op.as_str() {
-                "move" => current = [d[0], d[1]],
-                "lineTo" => {
-                    ops.extend(self.double_line(current, [d[0], d[1]], false));
-                    current = [d[0], d[1]];
+            match *segment {
+                Op::Move(p) => current = p,
+                Op::Line(p) => {
+                    ops.extend(self.double_line(current, p, false));
+                    current = p;
                 }
-                "bcurveTo" => {
-                    ops.extend(self.bezier(current, d.as_slice().try_into().unwrap()));
+                Op::Curve(d) => {
+                    ops.extend(self.bezier(current, d));
                     current = [d[4], d[5]];
                 }
-                _ => unreachable!(),
             }
         }
         ops
@@ -258,13 +253,15 @@ impl Rough {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                op(
-                    if i == 0 { "move" } else { "lineTo" },
-                    vec![p[0] + self.offset(2.), p[1] + self.offset(2.)],
-                )
+                let p = [p[0] + self.offset(2.), p[1] + self.offset(2.)];
+                if i == 0 {
+                    Op::Move(p)
+                } else {
+                    Op::Line(p)
+                }
             })
             .collect();
-        set("fillPath", ops)
+        set(SetKind::FillPath, ops)
     }
     fn hachure(&mut self, points: &[Point], cross: bool) -> OpSet {
         // The second pass rotates the same polygon back and forth, just as
@@ -274,7 +271,7 @@ impl Rough {
         if cross {
             ops.extend(self.hachure_pass(&mut polygon, 139.));
         }
-        set("fillSketch", ops)
+        set(SetKind::FillSketch, ops)
     }
     fn hachure_pass(&mut self, points: &mut [Point], angle: f64) -> Vec<Op> {
         let gap = self.gap.max(0.1);
@@ -293,12 +290,12 @@ impl Rough {
         }
         ops
     }
-    fn drawable(&self, shape: &str, sets: Vec<OpSet>) -> Drawable {
+    fn drawable(&self, shape: Shape, sets: Vec<OpSet>) -> Drawable {
         Drawable {
-            shape: shape.into(),
+            shape,
             sets,
             options: Options {
-                stroke: "#000000".into(),
+                stroke: Stroke::Ink,
                 stroke_width: self.width,
                 fill_weight: self.fill_weight,
                 stroke_line_dash: self.dash.clone(),
@@ -306,34 +303,23 @@ impl Rough {
         }
     }
 }
-fn op(name: &str, data: Vec<f64>) -> Op {
-    Op {
-        op: name.into(),
-        data,
-    }
-}
-fn set(kind: &str, ops: Vec<Op>) -> OpSet {
-    OpSet {
-        r#type: kind.into(),
-        ops,
-    }
+fn set(kind: SetKind, ops: Vec<Op>) -> OpSet {
+    OpSet { r#type: kind, ops }
 }
 fn curve(points: &[Point]) -> Vec<Op> {
     let mut ops = Vec::new();
     if points.len() > 3 {
-        ops.push(op("move", points[1].to_vec()));
+        ops.reserve(points.len() - 2);
+        ops.push(Op::Move(points[1]));
         for i in 1..points.len() - 2 {
-            ops.push(op(
-                "bcurveTo",
-                vec![
-                    points[i][0] + (points[i + 1][0] - points[i - 1][0]) / 6.,
-                    points[i][1] + (points[i + 1][1] - points[i - 1][1]) / 6.,
-                    points[i + 1][0] + (points[i][0] - points[i + 2][0]) / 6.,
-                    points[i + 1][1] + (points[i][1] - points[i + 2][1]) / 6.,
-                    points[i + 1][0],
-                    points[i + 1][1],
-                ],
-            ));
+            ops.push(Op::Curve([
+                points[i][0] + (points[i + 1][0] - points[i - 1][0]) / 6.,
+                points[i][1] + (points[i + 1][1] - points[i - 1][1]) / 6.,
+                points[i + 1][0] + (points[i][0] - points[i + 2][0]) / 6.,
+                points[i + 1][1] + (points[i][1] - points[i + 2][1]) / 6.,
+                points[i + 1][0],
+                points[i + 1][1],
+            ]));
         }
     }
     ops
@@ -472,15 +458,17 @@ fn path_points(segments: &[Op], roughness: f64) -> Vec<Point> {
     let mut points = Vec::new();
     let mut pending = Vec::new();
     for segment in segments {
-        let d = &segment.data;
-        if segment.op == "bcurveTo" {
-            if pending.is_empty() {
-                pending.push(*points.last().unwrap());
+        match *segment {
+            Op::Curve(d) => {
+                if pending.is_empty() {
+                    pending.push(*points.last().unwrap());
+                }
+                pending.extend([[d[0], d[1]], [d[2], d[3]], [d[4], d[5]]]);
             }
-            pending.extend([[d[0], d[1]], [d[2], d[3]], [d[4], d[5]]]);
-        } else {
-            flush_curve(&mut pending, &mut points);
-            points.push([d[0], d[1]]);
+            Op::Move(p) | Op::Line(p) => {
+                flush_curve(&mut pending, &mut points);
+                points.push(p);
+            }
         }
     }
     flush_curve(&mut pending, &mut points);
@@ -502,27 +490,24 @@ fn flush_curve(pending: &mut Vec<Point>, points: &mut Vec<Point>) {
     pending.clear();
 }
 fn quadratic(segments: &mut Vec<Op>, current: Point, control: Point, end: Point) {
-    segments.push(op(
-        "bcurveTo",
-        vec![
-            current[0] + 2. * (control[0] - current[0]) / 3.,
-            current[1] + 2. * (control[1] - current[1]) / 3.,
-            end[0] + 2. * (control[0] - end[0]) / 3.,
-            end[1] + 2. * (control[1] - end[1]) / 3.,
-            end[0],
-            end[1],
-        ],
-    ));
+    segments.push(Op::Curve([
+        current[0] + 2. * (control[0] - current[0]) / 3.,
+        current[1] + 2. * (control[1] - current[1]) / 3.,
+        end[0] + 2. * (control[0] - end[0]) / 3.,
+        end[1] + 2. * (control[1] - end[1]) / 3.,
+        end[0],
+        end[1],
+    ]));
 }
 fn rounded_rectangle(w: f64, h: f64) -> Vec<Op> {
     let r = (w.min(h) * 0.25).min(32.);
-    let mut s = vec![op("move", vec![r, 0.]), op("lineTo", vec![w - r, 0.])];
+    let mut s = vec![Op::Move([r, 0.]), Op::Line([w - r, 0.])];
     quadratic(&mut s, [w - r, 0.], [w, 0.], [w, r]);
-    s.push(op("lineTo", vec![w, h - r]));
+    s.push(Op::Line([w, h - r]));
     quadratic(&mut s, [w, h - r], [w, h], [w - r, h]);
-    s.push(op("lineTo", vec![r, h]));
+    s.push(Op::Line([r, h]));
     quadratic(&mut s, [r, h], [0., h], [0., h - r]);
-    s.push(op("lineTo", vec![0., r]));
+    s.push(Op::Line([0., r]));
     quadratic(&mut s, [0., r], [0., 0.], [r, 0.]);
     s
 }
@@ -532,15 +517,15 @@ fn rounded_diamond(w: f64, h: f64) -> Vec<Op> {
     let vr = tx.abs() * 0.25;
     let hr = ry.abs() * 0.25;
     vec![
-        op("move", vec![tx + vr, hr]),
-        op("lineTo", vec![w - vr, ry - hr]),
-        op("bcurveTo", vec![w, ry, w, ry, w - vr, ry + hr]),
-        op("lineTo", vec![tx + vr, h - hr]),
-        op("bcurveTo", vec![tx, h, tx, h, tx - vr, h - hr]),
-        op("lineTo", vec![vr, ry + hr]),
-        op("bcurveTo", vec![0., ry, 0., ry, vr, ry - hr]),
-        op("lineTo", vec![tx - vr, hr]),
-        op("bcurveTo", vec![tx, 0., tx, 0., tx + vr, hr]),
+        Op::Move([tx + vr, hr]),
+        Op::Line([w - vr, ry - hr]),
+        Op::Curve([w, ry, w, ry, w - vr, ry + hr]),
+        Op::Line([tx + vr, h - hr]),
+        Op::Curve([tx, h, tx, h, tx - vr, h - hr]),
+        Op::Line([vr, ry + hr]),
+        Op::Curve([0., ry, 0., ry, vr, ry - hr]),
+        Op::Line([tx - vr, hr]),
+        Op::Curve([tx, 0., tx, 0., tx + vr, hr]),
     ]
 }
 pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
@@ -552,7 +537,7 @@ pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
     let shape;
     match e.tool.as_str() {
         "rectangle" | "diamond" if e.rounded => {
-            shape = "path";
+            shape = Shape::Path;
             let segments = if e.tool == "rectangle" {
                 rounded_rectangle(w, h)
             } else {
@@ -571,7 +556,7 @@ pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
                         .into_iter()
                         .enumerate()
                         .filter_map(|(i, op)| {
-                            if i == 0 || op.op != "move" {
+                            if i == 0 || !matches!(op, Op::Move(_)) {
                                 Some(op)
                             } else {
                                 None
@@ -579,7 +564,7 @@ pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
                         })
                         .collect();
                     o.random = fill.random;
-                    sets.push(set("fillPath", ops));
+                    sets.push(set(SetKind::FillPath, ops));
                 } else {
                     sets.push(o.hachure(
                         &path_points(&segments, o.roughness),
@@ -590,9 +575,9 @@ pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
         }
         "rectangle" | "diamond" | "triangle" => {
             shape = if e.tool == "rectangle" {
-                "rectangle"
+                Shape::Rectangle
             } else {
-                "polygon"
+                Shape::Polygon
             };
             let points = match e.tool.as_str() {
                 "rectangle" => vec![[0., 0.], [w, 0.], [w, h], [0., h]],
@@ -613,7 +598,7 @@ pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
             }
         }
         "ellipse" => {
-            shape = "ellipse";
+            shape = Shape::Ellipse;
             let psq = (PI * 2. * (((w / 2.).powi(2) + (h / 2.).powi(2)) / 2.).sqrt()).sqrt();
             let steps = (9_f64.max((9. / 200_f64.sqrt()) * psq)).ceil();
             let increment = PI * 2. / steps;
@@ -623,14 +608,18 @@ pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
             outline = ops;
             if e.filled {
                 sets.push(if e.fill_style == "solid" {
-                    set("fillPath", o.ellipse(increment, center, r).0)
+                    set(SetKind::FillPath, o.ellipse(increment, center, r).0)
                 } else {
                     o.hachure(&points, e.fill_style == "cross-hatch")
                 });
             }
         }
         "line" | "arrow" => {
-            shape = if e.rounded { "curve" } else { "linearPath" };
+            shape = if e.rounded {
+                Shape::Curve
+            } else {
+                Shape::LinearPath
+            };
             let points = [[0., 0.], e.end];
             outline = if e.rounded {
                 o.curved_line(&points)
@@ -640,21 +629,15 @@ pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
         }
         _ => return Err(format!("unsupported tool {}", e.tool)),
     }
-    sets.push(set("path", outline));
+    sets.push(set(SetKind::Path, outline));
     let body = o.drawable(shape, sets);
     let mut heads = Vec::new();
     if e.tool == "arrow" {
         let ops = &body.sets.last().unwrap().ops;
         if ops.len() >= 2 {
-            let data = &ops[ops.len() - 1].data;
-            let prev = &ops[ops.len() - 2];
-            if data.len() == 6 {
+            if let Op::Curve(data) = ops[ops.len() - 1] {
                 let tip = [data[4], data[5]];
-                let p0 = if prev.op == "move" {
-                    [prev.data[0], prev.data[1]]
-                } else {
-                    [prev.data[4], prev.data[5]]
-                };
+                let p0 = ops[ops.len() - 2].end();
                 let equation = |i: usize| {
                     0.7_f64.powi(3) * tip[i]
                         + 3. * 0.3 * 0.7_f64.powi(2) * data[2 + i]
@@ -685,7 +668,7 @@ pub fn generate(e: &Request) -> Result<Vec<Drawable>, String> {
                             vec![]
                         };
                         let ops = head.double_line(start, tip, false);
-                        heads.push(head.drawable("line", vec![set("path", ops)]));
+                        heads.push(head.drawable(Shape::Line, vec![set(SetKind::Path, ops)]));
                     }
                 }
             }
